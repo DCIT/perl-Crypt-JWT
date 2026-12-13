@@ -1,5 +1,8 @@
 Changes for Crypt-JWT distribution
 
+0.039   2026-NEXT
+        - PR #45 new encode_jwt option auto_jti (sets the jti claim to a random UUIDv4)
+
 0.038   2026-05-16
         - SECURITY:
             * constant-time MAC compare;

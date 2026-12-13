@@ -669,7 +669,7 @@ Named arguments:
 
     **NOTE:** takes effect only when the `payload` argument is a HASH ref;
     silently ignored for string/ARRAY-ref payloads. Same applies to
-    `relative_exp` and `relative_nbf`.
+    `relative_exp`, `relative_nbf` and `auto_jti`.
 
 - relative\_exp
 
@@ -680,6 +680,18 @@ Named arguments:
 
     Set the `nbf` (Not Before) claim to current time + `relative_nbf`
     value (in seconds). See note under `auto_iat` about HASH-ref payloads.
+
+- auto\_jti
+
+    **Since: 0.039**
+
+    `1` - set the `jti` (JWT ID) claim to a random UUID version 4
+    (e.g. `6b442cc8-8889-471f-a94d-33ab0c7a4d21`). A `jti` value already
+    present in the payload is overwritten.
+
+    `0` (default) - do not set the `jti` claim.
+
+    See note under `auto_iat` about HASH-ref payloads.
 
 # SECURITY CONSIDERATIONS
 

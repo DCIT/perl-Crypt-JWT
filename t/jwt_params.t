@@ -36,6 +36,7 @@ my $h = { body=>"hash", number=>123456, text=>"Hello" };
 my $l = [ 11, 22, 33, 44, 55 ];
 my ($alg, $enc);
 my ($token, $decoded, $decoded_h);
+my $uuid_re = qr/\A[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/;
 
 for ([qw/PBES2-HS256+A128KW A128GCM/], ['HS512', '']) {
   ($alg, $enc) = @$_;
@@ -72,6 +73,10 @@ for ([qw/PBES2-HS256+A128KW A128GCM/], ['HS512', '']) {
     is($decoded, undef, "decoded - accepted_enc/5: enc=>'$enc' alg=>'$alg'");
     $decoded = eval { decode_jwt(key=>$k, token=>$token, accepted_enc=>qr/NOTFOUND/) };
     is($decoded, undef, "decoded - accepted_enc/6: enc=>'$enc' alg=>'$alg'");
+
+    $token = encode_jwt(key=>$k, auto_jti=>1, payload=>{data=>'Hello'}, alg=>$alg, enc=>$enc);
+    $decoded = decode_jwt(key=>$k, token=>$token, verify_jti=>$uuid_re);
+    like($decoded->{jti}, $uuid_re, "auto_jti (JWE): enc=>'$enc' alg=>'$alg'");
   }
 
   $token = encode_jwt(key=>$k, payload=>$p, alg=>$alg, enc=>$enc, zip=>['deflate', 1]);
@@ -247,6 +252,18 @@ for ([qw/PBES2-HS256+A128KW A128GCM/], ['HS512', '']) {
     ok(time - $iat < 2, "auto_iat/2");
     is($decoded->{nbf}, $iat-13,  "relative_nbf/2: alg=>'$alg'");
     is($decoded->{exp}, $iat-4, "relative_exp/2: alg=>'$alg'");
+
+    $token = encode_jwt(key=>$k, auto_jti=>1, payload=>{data=>'Hello'}, alg=>$alg);
+    $decoded = decode_jwt(key=>$k, token=>$token, verify_jti=>$uuid_re);
+    like($decoded->{jti}, $uuid_re, "auto_jti/1: alg=>'$alg'");
+    my $jti = $decoded->{jti};
+    $token = encode_jwt(key=>$k, auto_jti=>1, payload=>{data=>'Hello', jti=>'my-own-id'}, alg=>$alg);
+    $decoded = decode_jwt(key=>$k, token=>$token);
+    like($decoded->{jti}, $uuid_re, "auto_jti/2 (overwrites payload jti): alg=>'$alg'");
+    isnt($decoded->{jti}, $jti, "auto_jti/3 (unique): alg=>'$alg'");
+    $token = encode_jwt(key=>$k, auto_jti=>0, payload=>{data=>'Hello'}, alg=>$alg);
+    $decoded = decode_jwt(key=>$k, token=>$token);
+    ok(!exists $decoded->{jti}, "auto_jti/4 (off): alg=>'$alg'");
 
     $token = encode_jwt(key=>$k, payload=>{}, alg=>$alg);
     $decoded = eval { decode_jwt(key=>$k, token=>$token, verify_iss=>sub { return 1 }) };

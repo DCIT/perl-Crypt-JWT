@@ -203,6 +203,7 @@ sub _add_claims {
   $payload->{iat} = $now                       if $args{auto_iat};
   $payload->{exp} = $now + $args{relative_exp} if defined $args{relative_exp};
   $payload->{nbf} = $now + $args{relative_nbf} if defined $args{relative_nbf};
+  $payload->{jti} = Crypt::Misc::random_v4uuid() if $args{auto_jti};
 }
 
 sub _check_jwk_constraints {
@@ -1722,7 +1723,7 @@ C<0> (default) - do not set the C<iat> claim.
 
 B<NOTE:> takes effect only when the C<payload> argument is a HASH ref;
 silently ignored for string/ARRAY-ref payloads. Same applies to
-C<relative_exp> and C<relative_nbf>.
+C<relative_exp>, C<relative_nbf> and C<auto_jti>.
 
 =item relative_exp
 
@@ -1733,6 +1734,18 @@ value (in seconds). See note under C<auto_iat> about HASH-ref payloads.
 
 Set the C<nbf> (Not Before) claim to current time + C<relative_nbf>
 value (in seconds). See note under C<auto_iat> about HASH-ref payloads.
+
+=item auto_jti
+
+B<Since: 0.039>
+
+C<1> - set the C<jti> (JWT ID) claim to a random UUID version 4
+(e.g. C<6b442cc8-8889-471f-a94d-33ab0c7a4d21>). A C<jti> value already
+present in the payload is overwritten.
+
+C<0> (default) - do not set the C<jti> claim.
+
+See note under C<auto_iat> about HASH-ref payloads.
 
 =back
 
