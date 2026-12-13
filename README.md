@@ -102,7 +102,9 @@ Named arguments:
         ES256K              public ECC key, see ES256
         ES384               public ECC key, see ES256
         ES512               public ECC key, see ES256
-        EdDSA               public Ed25519 key
+        Ed25519             public Ed25519 key
+        Ed448               public Ed448 key
+        EdDSA               public Ed25519 or Ed448 key
 
         JWE alg header      key value
         ------------------  ----------------------------------
@@ -540,7 +542,11 @@ Named arguments:
         ES256K ...  ECDSA + SHA256 signature
         ES384  ...  ECDSA + SHA384 signature
         ES512  ...  ECDSA + SHA512 signature
-        EdDSA  ...  Ed25519 signature
+        Ed25519 ... Ed25519 signature (RFC 9864)
+        Ed448  ...  Ed448 signature (RFC 9864)
+        EdDSA  ...  Ed25519 or Ed448 signature (deprecated by RFC 9864, still supported)
+
+    **Since: 0.039** `Ed25519` and `Ed448`; `EdDSA` with Ed448 keys.
 
 - enc
 
@@ -579,7 +585,9 @@ Named arguments:
         ES256K              private ECC key, see ES256
         ES384               private ECC key, see ES256
         ES512               private ECC key, see ES256
-        EdDSA               private Ed25519 key
+        Ed25519             private Ed25519 key
+        Ed448               private Ed448 key
+        EdDSA               private Ed25519 or Ed448 key
 
         JWE alg header      key value
         ------------------  ----------------------------------

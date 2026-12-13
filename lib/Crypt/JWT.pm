@@ -16,6 +16,7 @@ use JSON qw(decode_json encode_json);
 use Crypt::PK::RSA;
 use Crypt::PK::ECC;
 use Crypt::PK::Ed25519;
+use Crypt::PK::Ed448;
 use Crypt::PK::X25519;
 use Crypt::PRNG qw(random_bytes);
 use Crypt::KeyWrap ':all';
@@ -88,15 +89,27 @@ sub _prepare_ecc_key {
   croak "JWT: invalid ECC key";
 }
 
-sub _prepare_ed25519_key {
-  my ($key) = @_;
-  croak "JWT: undefined Ed25519 key" unless defined $key;
-  croak "JWT: invalid Ed25519 key (cannot be scalar)" unless ref $key;
-  # we need Crypt::PK::Ed25519 object
-  return $key                           if ref($key) eq 'Crypt::PK::Ed25519';
-  return Crypt::PK::Ed25519->new($key)  if ref($key) eq 'HASH' || ref($key) eq 'SCALAR';
-  return Crypt::PK::Ed25519->new(@$key) if ref($key) eq 'ARRAY';
-  croak "JWT: invalid Ed25519 key";
+sub _prepare_eddsa_key {
+  my ($key, $alg) = @_; # alg: Ed25519, Ed448 or EdDSA (curve given by the key)
+  my $name = $alg eq 'Ed448' ? 'Ed448' : 'Ed25519';
+  croak "JWT: undefined $name key" unless defined $key;
+  croak "JWT: invalid $name key (cannot be scalar)" unless ref $key;
+  my @curves = $alg eq 'EdDSA' ? qw(Ed25519 Ed448) : ($alg);
+  # we need Crypt::PK::Ed25519 or Crypt::PK::Ed448 object
+  if (ref($key) =~ /^Crypt::PK::(Ed25519|Ed448)$/) {
+    my $crv = $1;
+    return $key if grep { $_ eq $crv } @curves;
+    croak "JWT: invalid $name key";
+  }
+  croak "JWT: invalid $name key" unless ref($key) =~ /^(HASH|SCALAR|ARRAY)$/;
+  my @args = ref($key) eq 'ARRAY' ? @$key : ($key);
+  my $err;
+  for my $crv (@curves) {
+    my $pk = eval { "Crypt::PK::$crv"->new(@args) };
+    return $pk if $pk;
+    $err ||= $@;
+  }
+  die $err;
 }
 
 sub _prepare_ecdh_key {
@@ -173,7 +186,7 @@ sub _kid_lookup {
   }
   return undef if !$found;
   return $found if $found->{kty} eq 'oct' && $alg =~ /^(HS|dir|PBES2-HS|A)/;
-  return $found if $found->{kty} eq 'OKP' && $alg =~ /^(EdDSA|ECDH-ES)/;
+  return $found if $found->{kty} eq 'OKP' && $alg =~ /^(EdDSA|Ed25519|Ed448|ECDH-ES)/;
   return $found if $found->{kty} eq 'EC'  && $alg =~ /^(ES|EC)/;
   return $found if $found->{kty} eq 'RSA' && $alg =~ /^(RS|PS)/;
   croak "JWT: key type '$found->{kty}' cannot be used with alg '$alg'";
@@ -224,7 +237,8 @@ sub _check_jwk_constraints {
     my $jwk_alg = $key->{alg};
     my $ok;
     if ($what eq 'JWS') {
-      my $fam_of = sub { $_[0] =~ /^(HS|RS|PS|ES|EdDSA)/ ? $1 : $_[0] };
+      # RFC 9864: Ed25519/Ed448 are EdDSA with the curve spelled out
+      my $fam_of = sub { $_[0] =~ /^(HS|RS|PS|ES|EdDSA)/ ? $1 : $_[0] =~ /^Ed(25519|448)$/ ? 'EdDSA' : $_[0] };
       $ok = $fam_of->($jwk_alg) eq $fam_of->($alg);
     }
     else {
@@ -268,6 +282,11 @@ sub _check_jwk_constraints {
     elsif ($key->{alg} =~ /^ES/) {
       croak "$what: JWK has unknown ECDSA alg '$key->{alg}'";
     }
+  }
+
+  # OKP self-consistency: JWK 'alg' Ed25519/Ed448 (RFC 9864) names the curve
+  if (($key->{kty} || '') eq 'OKP' && defined $key->{alg} && defined $key->{crv} && $key->{alg} =~ /^Ed(25519|448)$/) {
+    croak "$what: JWK alg/crv mismatch ($key->{alg} requires $key->{alg}, got $key->{crv})" if $key->{alg} ne $key->{crv};
   }
 }
 
@@ -784,8 +803,8 @@ sub _sign_jws {
     my $pk = _prepare_ecc_key($key);
     $sig  = $pk->sign_message_rfc7518($data, $hash);
   }
-  elsif ($alg eq 'EdDSA') { # Ed25519 signatures
-    my $pk = _prepare_ed25519_key($key);
+  elsif ($alg =~ /^(EdDSA|Ed25519|Ed448)$/) { # Ed25519/Ed448 signatures
+    my $pk = _prepare_eddsa_key($key, $alg);
     $sig  = $pk->sign_message($data);
   }
   return encode_b64u($sig);
@@ -821,8 +840,8 @@ sub _verify_jws {
     my $pk = _prepare_ecc_key($key);
     return 1 if $pk->verify_message_rfc7518($sig, $data, $hash);
   }
-  elsif ($alg eq 'EdDSA') { # Ed25519 signatures
-    my $pk = _prepare_ed25519_key($key);
+  elsif ($alg =~ /^(EdDSA|Ed25519|Ed448)$/) { # Ed25519/Ed448 signatures
+    my $pk = _prepare_eddsa_key($key, $alg);
     return 1 if $pk->verify_message($sig, $data);
   }
   return 0;
@@ -915,7 +934,7 @@ sub encode_jwt {
 
   croak "JWT: missing 'alg'" unless $args{alg};
   my $ser = $args{serialization} || 'compact';
-  if ($args{alg} =~ /^(none|EdDSA|(HS|RS|PS)(256|384|512)|ES(256|256K|384|512))$/) {
+  if ($args{alg} =~ /^(none|EdDSA|Ed25519|Ed448|(HS|RS|PS)(256|384|512)|ES(256|256K|384|512))$/) {
     ###JWS
     my ($b64u_header, $b64u_payload, $b64u_signature) = _encode_jws(%args);
     if ($ser eq 'compact') { # https://tools.ietf.org/html/rfc7515#section-7.1
@@ -1138,7 +1157,9 @@ Overview of supported keys:
  ES256K              public ECC key, see ES256
  ES384               public ECC key, see ES256
  ES512               public ECC key, see ES256
- EdDSA               public Ed25519 key
+ Ed25519             public Ed25519 key
+ Ed448               public Ed448 key
+ EdDSA               public Ed25519 or Ed448 key
 
  JWE alg header      key value
  ------------------  ----------------------------------
@@ -1610,7 +1631,11 @@ Supported JWS algorithms:
  ES256K ...  ECDSA + SHA256 signature
  ES384  ...  ECDSA + SHA384 signature
  ES512  ...  ECDSA + SHA512 signature
- EdDSA  ...  Ed25519 signature
+ Ed25519 ... Ed25519 signature (RFC 9864)
+ Ed448  ...  Ed448 signature (RFC 9864)
+ EdDSA  ...  Ed25519 or Ed448 signature (deprecated by RFC 9864, still supported)
+
+B<Since: 0.039> C<Ed25519> and C<Ed448>; C<EdDSA> with Ed448 keys.
 
 =item enc
 
@@ -1649,7 +1674,9 @@ A key used for token encryption (JWE) or token signing (JWS). The value depends 
  ES256K              private ECC key, see ES256
  ES384               private ECC key, see ES256
  ES512               private ECC key, see ES256
- EdDSA               private Ed25519 key
+ Ed25519             private Ed25519 key
+ Ed448               private Ed448 key
+ EdDSA               private Ed25519 or Ed448 key
 
  JWE alg header      key value
  ------------------  ----------------------------------
