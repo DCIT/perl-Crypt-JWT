@@ -32,7 +32,7 @@ jobs:
           - "arm64"
           - "x86_64"
         relver:
-          - "15.0"
+          - "15.1"
     steps:
       - uses: actions/checkout@v6
       - name: Start VM
