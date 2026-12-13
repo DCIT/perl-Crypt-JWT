@@ -585,6 +585,9 @@ C<RSA1_5>, C<RSA-OAEP>, and C<RSA-OAEP-256> from RFC 7518 sections 4.2 and 4.3.
 
 Values C<$enc_cek> and C<$cek> are binary octets.
 
+B<SECURITY:> with C<RSA1_5> it croaks on invalid padding; do not reveal this
+failure to the sender (RFC 7516 section 11.5).
+
 =head2 ecdhaes_key_wrap
 
 ECDH+AESKW key agreement/wrap algorithm as defined in L<https://tools.ietf.org/html/rfc7518#section-4.6>

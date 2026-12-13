@@ -754,6 +754,14 @@ verification/decryption. RSA keys with smaller moduli are rejected. This
 matches RFC 7518 section 3.3: "A key of size 2048 bits or larger MUST be
 used with these algorithms".
 
+## RSA1\_5 key encryption
+
+**Since: 0.039** `decode_jwt` does not reveal `RSA1_5` padding or key
+length errors (RFC 7516 section 11.5, Bleichenbacher attack); such tokens
+fail with `JWE: tag mismatch`. The RSA decryption itself is not
+constant-time, so if you do not need `RSA1_5` exclude it via
+`accepted_alg`.
+
 # SEE ALSO
 
 [Crypt::Cipher::AES](https://metacpan.org/pod/Crypt%3A%3ACipher%3A%3AAES), [Crypt::AuthEnc::GCM](https://metacpan.org/pod/Crypt%3A%3AAuthEnc%3A%3AGCM), [Crypt::PK::RSA](https://metacpan.org/pod/Crypt%3A%3APK%3A%3ARSA), [Crypt::PK::ECC](https://metacpan.org/pod/Crypt%3A%3APK%3A%3AECC), [Crypt::KeyDerivation](https://metacpan.org/pod/Crypt%3A%3AKeyDerivation), [Crypt::KeyWrap](https://metacpan.org/pod/Crypt%3A%3AKeyWrap)

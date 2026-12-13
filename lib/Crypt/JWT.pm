@@ -549,6 +549,14 @@ sub _encrypt_jwe_cek {
   croak "JWE: unknown alg '$alg'";
 }
 
+sub _enc_cek_len {
+  my ($enc) = @_; # returns CEK length in bytes
+  $enc = '' unless defined $enc;
+  return $1/8   if $enc =~ /^A(128|192|256)GCM$/;
+  return 2*$1/8 if $enc =~ /^A(128|192|256)CBC-HS(256|384|512)$/;
+  croak "JWE: unsupported enc '$enc'";
+}
+
 sub _decrypt_jwe_cek {
   my ($ecek, $key, $hdr) = @_;
   my $alg = $hdr->{alg};
@@ -570,7 +578,13 @@ sub _decrypt_jwe_cek {
   }
   elsif ($alg =~ /^RSA(-OAEP|-OAEP-256|1_5)$/) {
     $key = _prepare_rsa_key($key);
-    return rsa_key_unwrap($key, $ecek, $alg);
+    return rsa_key_unwrap($key, $ecek, $alg) if $alg ne 'RSA1_5';
+    # RFC 7516 sec 11.5: on any RSA1_5 failure go on with a random CEK (no padding oracle)
+    my $cek_len = _enc_cek_len($enc);
+    croak "rsa_key_unwrap: no private key" unless $key->is_private;
+    my $random_cek = random_bytes($cek_len);
+    my $cek = eval { local $SIG{__DIE__}; rsa_key_unwrap($key, $ecek, $alg) };
+    return defined $cek && length($cek) == $cek_len ? $cek : $random_cek;
   }
   elsif ($alg =~ /^ECDH-ES\+A(128|192|256)KW$/) {
     $key = _prepare_ecdh_key($key);
@@ -627,7 +641,9 @@ sub _decrypt_jwe_payload {
     my $len1 = $1/8;
     my $len2 = length($cek);
     croak "JWE: wrong AES key length ($len1 vs. $len2) for $enc" unless $len1 == $len2;
-    return gcm_decrypt_verify('AES', $cek, $iv, $aad, $ct, $tag);
+    my $pt = gcm_decrypt_verify('AES', $cek, $iv, $aad, $ct, $tag);
+    croak "JWE: tag mismatch" unless defined $pt;
+    return $pt;
   }
   elsif ($enc =~ /^A(128|192|256)CBC-HS(256|384|512)$/) {
     # https://tools.ietf.org/html/rfc7518#section-5.2
@@ -1821,6 +1837,14 @@ matches RFC 7518 section 3.3: "A key of size 2048 bits or larger MUST be
 used with these algorithms".
 
 =back
+
+=head2 RSA1_5 key encryption
+
+B<Since: 0.039> C<decode_jwt> does not reveal C<RSA1_5> padding or key
+length errors (RFC 7516 section 11.5, Bleichenbacher attack); such tokens
+fail with C<JWE: tag mismatch>. The RSA decryption itself is not
+constant-time, so if you do not need C<RSA1_5> exclude it via
+C<accepted_alg>.
 
 =head1 SEE ALSO
 
