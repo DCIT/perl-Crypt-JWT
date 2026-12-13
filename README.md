@@ -407,6 +407,16 @@ Named arguments:
 
     `undef` (default) - do not verify 'jti' claim
 
+- verify\_claims
+
+    **Since: 0.039** HASH ref with checks of other claims (e.g. `nonce`, `azp`):
+
+        verify_claims => { nonce => $expected, azp => qr/^client/, amr => sub { ... } }
+
+    Each check (CODE ref, Regexp ref or Scalar) works like `verify_jti`; if
+    the claim is missing or the check is `undef`, verification fails. Claims
+    having their own `verify_XXX` option are not allowed here.
+
 - verify\_iat
 
     **NOTE:** `verify_iat` is asymmetric with `verify_nbf`/`verify_exp`.
@@ -450,7 +460,7 @@ Named arguments:
 
 - ignore\_claims
 
-    `1` - do not check claims (iat, exp, nbf, iss, aud, sub, jti), **BEWARE: DANGEROUS, INSECURE.**
+    `1` - do not check claims (iat, exp, nbf, iss, aud, sub, jti, verify\_claims), **BEWARE: DANGEROUS, INSECURE.**
 
     `0` (default) - check claims
 

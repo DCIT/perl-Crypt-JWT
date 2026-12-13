@@ -343,6 +343,15 @@ sub _verify_claims {
 
   return if $args{ignore_claims};
 
+  my $other = $args{verify_claims}; # { claim_name => check }
+  if (defined $other) {
+    croak "JWT: verify_claims must be a HASH ref" unless ref $other eq 'HASH';
+    for my $claim (sort keys %$other) {
+      croak "JWT: verify_claims cannot check '$claim' (use verify_$claim)" if $claim =~ /^(exp|nbf|iat|iss|sub|aud|jti)$/;
+      croak "JWT: verify_claims has undefined check for '$claim'" unless defined $other->{$claim};
+    }
+  }
+
   if (ref($payload) ne 'HASH') {
     # https://github.com/DCIT/perl-Crypt-JWT/issues/31
     # payload needs to be decoded into a HASH for checking any verify_XXXX
@@ -351,6 +360,7 @@ sub _verify_claims {
         croak "JWT: cannot check verify_$claim (payload not decoded JSON/HASH)";
       }
     }
+    croak "JWT: cannot check verify_claims (payload not decoded JSON/HASH)" if $other && %$other;
     return; # nothing to check
   }
 
@@ -421,30 +431,32 @@ sub _verify_claims {
   ### iss, sub, jti
   foreach my $claim (qw(iss sub jti)) {
     my $check = $args{"verify_$claim"};
-    next unless (defined $check);
-
-    if (exists $payload->{$claim}) {
-      if (ref $check eq 'Regexp') {
-        my $value = $payload->{$claim};
-        $value = "" if !defined $value;
-        croak "JWT: $claim claim re check failed" unless $value =~ $check;
-      }
-      elsif (ref $check eq 'CODE') {
-        croak "JWT: $claim claim code check failed" unless $check->($payload->{$claim});
-      }
-      elsif (!ref $check) {
-        my $value = $payload->{$claim};
-        croak "JWT: $claim claim scalar check failed" unless defined $value && $value eq $check;
-      }
-      else {
-        croak "JWT: verify_$claim must be Regexp, Scalar or CODE";
-      }
-    }
-    else {
-      croak "JWT: $claim claim required but missing"
-    }
+    _check_claim($payload, $claim, $check, "verify_$claim") if defined $check;
   }
 
+  ### other claims (e.g. nonce)
+  if ($other) {
+    _check_claim($payload, $_, $other->{$_}, "verify_claims '$_'") for sort keys %$other;
+  }
+}
+
+sub _check_claim {
+  my ($payload, $claim, $check, $optname) = @_;
+  croak "JWT: $claim claim required but missing" unless exists $payload->{$claim};
+  my $value = $payload->{$claim};
+  if (ref $check eq 'Regexp') {
+    $value = "" if !defined $value;
+    croak "JWT: $claim claim re check failed" unless $value =~ $check;
+  }
+  elsif (ref $check eq 'CODE') {
+    croak "JWT: $claim claim code check failed" unless $check->($value);
+  }
+  elsif (!ref $check) {
+    croak "JWT: $claim claim scalar check failed" unless defined $value && $value eq $check;
+  }
+  else {
+    croak "JWT: $optname must be Regexp, Scalar or CODE";
+  }
 }
 
 sub _payload_zip {
@@ -1492,6 +1504,16 @@ C<Scalar> - 'jti' claim value has to be equal to given string. B<Since: 0.029>
 
 C<undef> (default) - do not verify 'jti' claim
 
+=item verify_claims
+
+B<Since: 0.039> HASH ref with checks of other claims (e.g. C<nonce>, C<azp>):
+
+ verify_claims => { nonce => $expected, azp => qr/^client/, amr => sub { ... } }
+
+Each check (CODE ref, Regexp ref or Scalar) works like C<verify_jti>; if
+the claim is missing or the check is C<undef>, verification fails. Claims
+having their own C<verify_XXX> option are not allowed here.
+
 =item verify_iat
 
 B<NOTE:> C<verify_iat> is asymmetric with C<verify_nbf>/C<verify_exp>.
@@ -1535,7 +1557,7 @@ Tolerance in seconds related to C<verify_exp>, C<verify_nbf> and C<verify_iat>. 
 
 =item ignore_claims
 
-C<1> - do not check claims (iat, exp, nbf, iss, aud, sub, jti), B<BEWARE: DANGEROUS, INSECURE.>
+C<1> - do not check claims (iat, exp, nbf, iss, aud, sub, jti, verify_claims), B<BEWARE: DANGEROUS, INSECURE.>
 
 C<0> (default) - check claims
 

@@ -5,6 +5,7 @@ Changes for Crypt-JWT distribution
         - fix: decode_jwt croaks on A*GCM tag mismatch (used to return undef)
         - PR #45 new encode_jwt option auto_jti (sets the jti claim to a random UUIDv4)
         - fix #46 new JWS algs Ed25519 + Ed448 (RFC 9864), EdDSA still supported
+        - fix #36 new decode_jwt option verify_claims (checks other claims e.g. nonce)
         - require CryptX >= 0.089
 
 0.038   2026-05-16
