@@ -1,6 +1,6 @@
 Changes for Crypt-JWT distribution
 
-0.039   2026-NEXT
+0.039   2026-12-18
         - fix: RSA1_5 decryption no longer reveals padding errors (RFC 7516 section 11.5)
         - fix: decode_jwt croaks on A*GCM tag mismatch (used to return undef)
         - PR #45 new encode_jwt option auto_jti (sets the jti claim to a random UUIDv4)
