@@ -569,12 +569,14 @@ sub _encrypt_jwe_cek {
   }
   elsif ($alg =~ /^ECDH-ES\+A(128|192|256)KW$/) {
     $key = _prepare_ecdh_key($key);
-    ($ecek, $hdr->{epk}) = ecdhaes_key_wrap($key, $cek, $alg, $hdr->{apu}, $hdr->{apv});
+    ($ecek, my $epk) = ecdhaes_key_wrap($key, $cek, $alg, $hdr->{apu}, $hdr->{apv});
+    $hdr->{epk} = decode_json($epk); # RFC 7518 section 4.6.1.1: a JSON object, not a string
     return ($cek, $ecek);
   }
   elsif ($alg eq 'ECDH-ES') {
     $key = _prepare_ecdh_key($key);
-    ($cek, $hdr->{epk}) = ecdh_key_wrap($key, $enc, $hdr->{apu}, $hdr->{apv});
+    ($cek, my $epk) = ecdh_key_wrap($key, $enc, $hdr->{apu}, $hdr->{apv});
+    $hdr->{epk} = decode_json($epk); # RFC 7518 section 4.6.1.1: a JSON object, not a string
     return ($cek, '');
   }
   croak "JWE: unknown alg '$alg'";
