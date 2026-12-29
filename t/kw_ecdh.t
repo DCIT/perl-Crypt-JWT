@@ -115,4 +115,11 @@ for my $curve (qw(X25519 X448)) {
   like($@, qr/ecdh_key_unwrap: no private key/, "$curve unwrap requires a private key");
 }
 
+for my $enc ('unknown', 'A128GCMKW', "A128GCM\n", 'A128CBC-HS512', 'A128CBC-HS256x') {
+  eval { ecdh_key_wrap($kek_private, $enc) };
+  like($@, qr/ecdh_key_wrap: invalid enc/, 'reject unsupported direct ECDH enc on wrap');
+  eval { ecdh_key_unwrap($kek_private, $enc, undef) };
+  like($@, qr/ecdh_key_unwrap: invalid enc/, 'reject unsupported enc before importing epk');
+}
+
 done_testing;

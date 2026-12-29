@@ -193,6 +193,36 @@ ok($rec->[1]{header}{iv} && $rec->[1]{header}{tag}, 'GCMKW IV and tag per recipi
 is(ref($rec->[2]{header}{epk}), 'HASH', 'ECDH ephemeral JWK per recipient');
 ok($rec->[3]{header}{p2s} && $rec->[3]{header}{p2c} == 1000, 'PBES2 salt and count per recipient');
 my %decrypt = (token => $jwe, serialization => 'general');
+{
+  my $signed = encode_jwt(%jws, signatures => [
+    map { {alg => 'HS256', key => $a, extra_headers => {typ => $_}} } qw(first second)
+  ]);
+  my $wrapped = encode_jwt(%jwe, extra_headers => {}, recipients => [
+    map { {alg => 'A256KW', key => $a, unprotected_headers => {typ => $_}} } qw(first second)
+  ]);
+  for my $case (['JWS', $signed], ['JWE', $wrapped]) {
+    my ($what, $message) = @$case;
+    my %args = (token => $message, serialization => 'general', key => $a);
+    my ($got) = decode_jwt(%args, decode_header => 1, verify_typ => sub { $_[0] eq 'second' });
+    is($got->{typ}, 'second', "$what false callback allows fallback");
+    my $calls = 0;
+    rejects(sub { decode_jwt(%args, verify_typ => sub { die "callback exception\n" if ++$calls == 1; 1 }) },
+            qr/^callback exception\n\z/, "$what propagates callback exceptions");
+    is($calls, 1, "$what stops on a callback exception");
+    rejects(sub { decode_jwt(%args, verify_typ => []) }, qr/verify_typ must/, "$what bad verify_typ");
+    rejects(sub { decode_jwt(%args, accepted_alg => {}) }, qr/accepted_alg must/, "$what bad accepted_alg");
+    rejects(sub { decode_jwt(%args, accepted_alg => [undef]) }, qr/accepted_alg must/, "$what bad algorithm list");
+    rejects(sub { decode_jwt(token => $message, serialization => 'general') }, qr/missing key/, "$what missing key");
+    my $called;
+    rejects(sub { decode_jwt(%args, key => $b, verify_typ => sub { ++$called }) }, qr/no matching/, "$what wrong key");
+    ok(!$called, "$what does not call verify_typ for unauthenticated entries");
+  }
+  for my $policy ('all', ['a']) {
+    rejects(sub { decode_jwt(%verify, verify_signatures => $policy, verify_typ => sub { die "check failed\n" }) },
+            qr/^check failed\n\z/, 'propagate exceptions under all and required policies');
+  }
+  rejects(sub { decode_jwt(%decrypt, key => $a, accepted_enc => {}) }, qr/accepted_enc must/, 'bad accepted_enc');
+}
 for my $recipient (@{$jwe{recipients}}) {
   my ($header, $data) = decode_jwt(%decrypt, key => $recipient->{key}, decode_header => 1, verify_typ => 'test');
   is($data, 'shared', "$recipient->{alg} alone decrypts the message");
@@ -242,6 +272,12 @@ rejects(sub { encode_jwt(%jwe, extra_headers => {epk => {}}) }, qr/duplicate hea
   my $bad = decode_json($pair);
   $bad->{recipients}[0]{encrypted_key} = encode_b64u('x' x 40);
   local $Crypt::JWT::MAX_PBES2_ITER = 1500;
+  rejects(sub { encode_jwt(%jwe, recipients => [@{$jwe{recipients}}[3,3]]) },
+          qr/iteration budget exceeded/, 'bound aggregate PBES2 work during encoding');
+  my $exact = encode_jwt(%jwe, recipients => [
+    map { {alg => 'PBES2-HS256+A128KW', key => $_, unprotected_headers => {p2c => 750}} } qw(first second)
+  ]);
+  is(decode_jwt(%decrypt, token => $exact, key => 'second'), 'shared', 'last recipient fits exact budget');
   rejects(sub { decode_jwt(%decrypt, token => encode_json($bad), key => 'password') }, qr/no matching/, 'bound aggregate PBES2 work');
   is(decode_jwt(%decrypt, token => $pair, key => 'password'), 'shared', 'stop after first authenticated recipient');
 }

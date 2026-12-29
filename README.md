@@ -80,6 +80,9 @@ message, or a requested claim check fails.
 Claim checks operate on a decoded JSON object (a Perl hash reference).
 By default, `decode_jwt` checks `exp` and `nbf` when present and ignores
 `iat`. Use `verify_exp => 1` to require an expiration time.
+If the payload is not a decoded object, requiring a timestamp or setting
+any defined `verify_iss`, `verify_sub`, `verify_aud` or `verify_jti`
+check causes an error. This includes matching against `''` or `'0'`.
 
 [RFC 7519 sections 4.1.4-4.1.6](https://www.rfc-editor.org/rfc/rfc7519.html#section-4.1.4)
 require `exp`, `nbf` and `iat` to be JSON numbers representing seconds
@@ -132,6 +135,11 @@ Named arguments:
     An explicit `key` takes precedence over `kid_keys`, which takes precedence
     over `key_from_jwk_header`. A list of required signers in `verify_signatures`
     requires `kid_keys` and forbids an explicit `key`.
+
+- strict\_key\_policy
+
+    **Since: 0.040** Set to `1` to check the selected key against the exact
+    algorithm and operation. Disabled by default. See ["Strict key policy"](#strict-key-policy).
 
 - keypass
 
@@ -290,8 +298,10 @@ Named arguments:
     `0` returns the payload as octets. Use this when the exact bytes matter.
     Claim checks require a decoded hash reference.
 
-    `1` requires JSON decoding. Use this for a JWT claims object or a JSON array.
-    A decoding error or a Perl false result causes an exception.
+    `1` requires valid JSON and croaks on a decoding error. **Since: 0.040**
+    this accepts JSON scalars as well as objects and arrays. JSON `null`
+    returns Perl `undef`. A successful call can also return `0`, an empty
+    string or a JSON false value. Check `$@` after `eval` to detect errors.
 
     `undef` (default) tries to decode JSON and falls back to octets if decoding
     fails or returns `undef`. With `detached_payload` or
@@ -398,6 +408,11 @@ Named arguments:
     A code reference receives the original `typ` value and must return true.
     A regular expression must match the original value.
 
+    In General JSON, this check runs only after a signature verifies or a
+    recipient authenticates the ciphertext. A false result disqualifies that
+    entry. An exception from the callback stops decoding and propagates to
+    the caller, even if another signature or recipient could match.
+
     For a scalar check, `typ` must be a JSON string. Since 0.040, `decode_jwt` lowercases
     both strings for comparison and adds `application/` to each value that has
     no slash. For example, `verify_typ => 'JWT'` accepts `jwt` and
@@ -462,6 +477,10 @@ Named arguments:
 
     Mandatory. Specify the algorithm at the top level for compact and flattened
     serialization, or in each signature or recipient for General JSON.
+
+    **Since: 0.040** All JWS serializations reject the JWE-only options `enc`,
+    `aad` and `shared_unprotected_headers`. Omit these options when signing,
+    even if their values are empty or `undef`.
 
     For JWE, `alg` selects how the recipient obtains the content encryption
     key (CEK). The following key sizes are in bytes.
@@ -563,6 +582,12 @@ Named arguments:
     key for asymmetric signatures and the recipient's public key for asymmetric
     encryption. `none` needs no key. See [Key formats](#key-formats).
 
+- strict\_key\_policy (signing or encryption)
+
+    **Since: 0.040** Set to `1` to apply ["Strict key policy"](#strict-key-policy) to every
+    signer or recipient. Supply this option at the top level, including for
+    General JSON. Disabled by default.
+
 - keypass (private key password)
 
     Optional password for an encrypted private key supplied by reference
@@ -578,6 +603,8 @@ Named arguments:
 
     Optional hash reference of additional protected header parameters.
     For example, set `kid` to let the verifier select a key with `kid_keys`.
+    **Since: 0.040** `encode_jwt` requires `kid` to be a JSON string in both
+    protected and unprotected headers. Quote numeric IDs, for example `'123'`.
 
         my $token = encode_jwt(payload => $claims, key => $rsa_private,
                                alg => 'RS256', extra_headers => { kid => 'key1' });
@@ -586,7 +613,9 @@ Named arguments:
     For PBES2, `p2s` on input specifies the length of the random salt in
     bytes (8 to 9999, default 16). `encode_jwt` replaces it with the
     base64url-encoded salt. `p2c` is a positive integer iteration count
-    (default 5000, maximum 2147483647).
+    (default 5000). The count must fit both `$Crypt::JWT::MAX_PBES2_ITER`
+    and a signed 32-bit integer. Omit a parameter to use its default.
+    Invalid counts and salt lengths cause an exception.
 
         my $token = encode_jwt(
           payload => $claims, key => $password, alg => 'PBES2-HS512+A256KW',
@@ -594,7 +623,7 @@ Named arguments:
         );
 
     **Since: 0.040** `encode_jwt` writes `p2c` as a JSON integer even if
-    supplied as a numeric string. `decode_jwt` also accepts legacy counts
+    supplied as a decimal digit string. `decode_jwt` also accepts legacy counts
     written as decimal digit strings. It requires a positive count within
     `$Crypt::JWT::MAX_PBES2_ITER` and at least eight decoded bytes in `p2s`
     ([RFC 7518 section 4.8.1](https://www.rfc-editor.org/rfc/rfc7518.html#section-4.8.1)).
@@ -769,7 +798,7 @@ Choose the key type and length for the algorithm listed under [encode\_jwt](#enc
 used as an HMAC secret if the verifier also accepts HMAC algorithms.
 Use a reference such as `\$pem` and set `accepted_alg`.
 
-When verifying or decrypting with a JWK hash (including a JWK Set or
+By default, when verifying or decrypting with a JWK hash (including a JWK Set or
 protected `jwk` header), `decode_jwt` checks the optional `use`,
 `key_ops` and `alg` metadata. `use` must be `sig` for JWS or `enc`
 for JWE. A `key_ops` array must allow `verify` for JWS or at least one
@@ -779,6 +808,38 @@ For JWS, a JWK's `alg` must match the algorithm family (HS, RS, PS, ES
 or EdDSA). For JWE it must match `alg` exactly, except that `dir` uses
 `enc` for this check. Set `accepted_alg` and, for JWE, `accepted_enc`
 to enforce the exact algorithms you expect.
+
+## Strict key policy
+
+**Since: 0.040** Both functions accept `strict_key_policy => 1`.
+This checks each key used for a cryptographic operation, including JWKs
+passed as hashes or JSON references, selected from `kid_keys` or read
+from a protected `jwk` header.
+
+    my $token = encode_jwt(payload => $claims, alg => 'RS256',
+                           key => $private_jwk, strict_key_policy => 1);
+    my $data = decode_jwt(token => $token, accepted_alg => 'RS256',
+                          key => $public_jwk, strict_key_policy => 1);
+
+The JWK metadata fields remain optional. If present, `alg` must match
+exactly, including the distinction between `EdDSA`, `Ed25519` and
+`Ed448`. For `dir`, `alg` on the key must match the JWE `enc`.
+`use` must be `sig` for JWS or `enc` for JWE. `key_ops` must be an
+array of unique strings consistent with `use` and permit the operation
+below ([RFC 7517 sections 4.2-4.4](https://www.rfc-editor.org/rfc/rfc7517.html#section-4.2)).
+
+    Key use                   encode_jwt               decode_jwt
+    ------------------------  -----------------------  -----------------------
+    JWS                       sign                     verify
+    JWE dir                   encrypt                  decrypt
+    JWE ECDH-ES variants      deriveKey or deriveBits  deriveKey or deriveBits
+    JWE AES, RSA or PBES2     wrapKey                  unwrapKey
+
+For every key format, the ECDSA curve and AES wrapping key length must
+match the algorithm. The legacy `P-256K` spelling of `secp256k1`
+remains accepted. Keep setting `accepted_alg` and, for JWE,
+`accepted_enc` when decoding. This option leaves the configured
+[key-strength minimums](#key-strength-minimums) unchanged.
 
 # SECURITY CONSIDERATIONS
 
@@ -790,8 +851,9 @@ Set these package variables after loading Crypt::JWT and before calling
 - `$Crypt::JWT::MAX_PBES2_ITER` (default `3_000_000`)
 
     **Since: 0.038** Maximum accepted PBES2 `p2c` (iteration count) on decode.
-    **Since: 0.040** For General JWE this limit also applies to the sum of
-    iterations across attempted recipients.
+    **Since: 0.040** The same limit applies on encode. For General JWE the
+    limit covers the sum across all PBES2 recipients on encode and across
+    attempted PBES2 recipients on decode.
 
 - `$Crypt::JWT::MAX_JOSE_ENTRIES` (default `64`)
 
@@ -805,8 +867,9 @@ Set these package variables after loading Crypt::JWT and before calling
 
 - `$Crypt::JWT::MIN_HMAC_KEY_LEN` (default `4`)
 
-    Minimum HMAC key length (bytes) for HS256/384/512. See
-    [Key-strength minimums](#key-strength-minimums) for the sizes required by RFC 7518.
+    Minimum HMAC key length in bytes for signing and verification. The default
+    preserves backward compatibility. See [Key-strength minimums](#key-strength-minimums)
+    for the sizes required by RFC 7518.
     **Since: 0.038**
 
 - `$Crypt::JWT::MIN_RSA_BITS` (default `2048`)
@@ -817,12 +880,16 @@ Set these package variables after loading Crypt::JWT and before calling
 
 ## Key-strength minimums
 
-**HMAC** Use a randomly generated key of at least 32 bytes for `HS256`,
-48 bytes for `HS384` or 64 bytes for `HS512`
-([RFC 7518 section 3.2](https://www.rfc-editor.org/rfc/rfc7518.html#section-3.2)).
-For backward compatibility, the default `$Crypt::JWT::MIN_HMAC_KEY_LEN`
-is only 4 bytes. This single limit applies to all three algorithms on
-both signing and verification.
+**HMAC** Crypt::JWT intentionally keeps `$Crypt::JWT::MIN_HMAC_KEY_LEN`
+at 4 bytes by default so existing applications can continue to sign and
+verify tokens with legacy keys. **This default is below the minimum key
+lengths required by [RFC 7518 section 3.2](https://www.rfc-editor.org/rfc/rfc7518.html#section-3.2).**
+Enabling `strict_key_policy` leaves this limit unchanged.
+
+Use randomly generated keys of at least 32 bytes for `HS256`, 48 bytes
+for `HS384` or 64 bytes for `HS512`. The module applies one limit to
+all three algorithms. To enforce a minimum that covers all three, set
+`$Crypt::JWT::MIN_HMAC_KEY_LEN` to `64` at startup.
 
 **RSA** The default `$Crypt::JWT::MIN_RSA_BITS` is 2048. It applies to
 signing, verification, key encryption and key decryption.

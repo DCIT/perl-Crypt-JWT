@@ -26,21 +26,22 @@ use Crypt::Mac::HMAC qw(hmac);
 use Compress::Raw::Zlib;
 use Scalar::Util qw(looks_like_number);
 
-# DoS guards on decode
+# Resource limits
 our $MAX_PBES2_ITER     = 3_000_000;         # max accepted PBES2 'p2c' (iteration count)
 our $MAX_INFLATED_SIZE  = 10 * 1024 * 1024;  # max accepted size of payload after 'zip' inflation
 our $MAX_JOSE_ENTRIES   = 64;                # max signatures or recipients in General JSON
 
-# Key-strength minimums. Values lower than the RFC 7518 strict requirement
-# but high enough that the cryptographic security argument holds (see
-# SECURITY CONSIDERATIONS in the POD). Tunable at startup if a deployer has
-# a stronger or weaker policy.
+# The 4-byte HMAC minimum preserves backward compatibility. It is below
+# the RFC 7518 section 3.2 requirements. See SECURITY CONSIDERATIONS.
 our $MIN_HMAC_KEY_LEN   = 4;                 # minimum HMAC key length (bytes) for HS256/HS384/HS512
 our $MIN_RSA_BITS       = 2048;              # minimum RSA modulus size (bits) for RS*/PS*/RSA-OAEP*/RSA1_5
 
-my $RSA_JWE_ALG = qr/RSA(?:1_5|-OAEP(?:-256|-384|-512)?)/;
 my $JWS_ALG = qr/(?:EdDSA|Ed25519|Ed448|(?:HS|RS|PS)(?:256|384|512)|ES(?:256|256K|384|512))/;
-my $JWE_ALG = qr/(?:dir|A(?:128|192|256)(?:GCM)?KW|PBES2-(?:HS256\+A128KW|HS384\+A192KW|HS512\+A256KW)|$RSA_JWE_ALG|ECDH-ES(?:\+A(?:128|192|256)KW)?)/;
+my %AES_KW_LEN = (A128KW => 16, A192KW => 24, A256KW => 32,
+                  A128GCMKW => 16, A192GCMKW => 24, A256GCMKW => 32);
+my %JWE_ALG = map { $_ => 1 } ('dir', 'ECDH-ES', keys %AES_KW_LEN, Crypt::KeyWrap::_wrap_algorithms());
+my %EC_CURVE_FOR = (ES256 => 'P-256', ES256K => 'secp256k1', ES384 => 'P-384', ES512 => 'P-521',
+                    ES521 => 'P-521'); # ES521 is a legacy JWK alias only
 
 # Compact JWE can have empty ciphertext (fourth segment). Reject padding alone.
 my $TOKEN_RE_STRICT  = qr/^([a-zA-Z0-9_-]+)=*\.([a-zA-Z0-9_-]*)=*\.([a-zA-Z0-9_-]*)=*(?:\.(?!=)([a-zA-Z0-9_-]*)=*\.([a-zA-Z0-9_-]+)=*)?$/;
@@ -190,16 +191,22 @@ sub _index_kid_keys {
   return \%index;
 }
 
+sub _jwk_type_matches {
+  my ($kty, $alg) = @_;
+  return $alg =~ /\A(?:HS|dir|PBES2-HS|A)/             if $kty eq 'oct';
+  return $alg =~ /\A(?:EdDSA|Ed25519|Ed448|ECDH-ES)/   if $kty eq 'OKP';
+  return $alg =~ /\A(?:ES|ECDH-ES)/                    if $kty eq 'EC';
+  return $alg =~ /\A(?:RS|PS)/                         if $kty eq 'RSA';
+  return 0;
+}
+
 sub _kid_lookup {
   my ($kid, $index, $alg) = @_;
   return undef unless defined $kid && defined $alg;
   my $found = $index->{$kid};
   return $found if ref($found) eq 'SCALAR';
   return undef unless $found && $found->{kty};
-  return $found if $found->{kty} eq 'oct' && $alg =~ /^(HS|dir|PBES2-HS|A)/;
-  return $found if $found->{kty} eq 'OKP' && $alg =~ /^(EdDSA|Ed25519|Ed448|ECDH-ES)/;
-  return $found if $found->{kty} eq 'EC'  && $alg =~ /^(ES|EC)/;
-  return $found if $found->{kty} eq 'RSA' && $alg =~ /^(RS|PS)/;
+  return $found if _jwk_type_matches($found->{kty}, $alg);
   croak "JWT: key type '$found->{kty}' cannot be used with alg '$alg'";
 }
 
@@ -254,6 +261,7 @@ sub _encode_headers {
   my ($headers) = @_;
   return {} unless defined $headers;
   croak "JWT: headers must be a hash reference" unless ref($headers) eq 'HASH';
+  croak "JWT: invalid 'kid' (expected a JSON string)" if exists $headers->{kid} && !_is_json_string($headers->{kid});
   my %copy = %$headers;
   $copy{jwk} = _normalize_ec_jwk($copy{jwk}) if ref($copy{jwk}) eq 'HASH';
   return \%copy;
@@ -273,7 +281,14 @@ sub _resolve_key {
     $key = _jwk_from_header($protected, $header->{alg});
   }
   croak "$what: missing key" unless defined $key;
-  return _normalize_ec_jwk($key);
+  my $alg = $header->{alg};
+  if ($args->{strict_key_policy}) {
+    return $what eq 'JWS' ? _strict_key($key, $alg, 'verify')
+                          : _strict_key($key, $alg, 'decrypt', $header->{enc});
+  }
+  $key = _normalize_ec_jwk($key);
+  _check_jwk_constraints($key, $alg eq 'dir' ? $header->{enc} : $alg, $what);
+  return $key;
 }
 
 # RFC 7515 and RFC 7516 section 7.2.1 require disjoint header names.
@@ -335,24 +350,64 @@ sub _jwk_from_header {
   croak "JWS: unsupported jwk header for alg '$alg'";
 }
 
+# Apply the same opt-in policy to each selected signing, verification,
+# encryption or decryption key, regardless of serialization.
+sub _strict_key {
+  my ($key, $alg, $op, $enc) = @_;
+  my $what = defined $enc ? 'JWE' : 'JWS';
+  # A keypass wraps the original key in an array. Inspect a JWK before
+  # CryptX imports it and discards the metadata.
+  my $source = ref($key) eq 'ARRAY' ? $key->[0] : $key;
+  if (ref($source) eq 'SCALAR' && defined $$source && $$source =~ /\A\s*\{/) {
+    $source = eval { decode_json($$source) };
+    croak "$what: invalid JWK JSON" unless ref($source) eq 'HASH';
+  }
+  if (ref($source) eq 'HASH') {
+    $key = _normalize_ec_jwk($source);
+    my $kty = $key->{kty} || '';
+    croak "$what: JWK 'kty' does not match '$alg'" unless _jwk_type_matches($kty, $alg);
+    if ($alg =~ /\AECDH-/) {
+      croak "JWE: invalid OKP curve for '$alg'" if $kty eq 'OKP' && ($key->{crv} || '') !~ /\AX(?:25519|448)\z/;
+      $op = 'deriveKey';
+    }
+    elsif ($what eq 'JWE' && $alg ne 'dir') {
+      $op = $op eq 'encrypt' ? 'wrapKey' : 'unwrapKey';
+    }
+    _check_jwk_constraints($key, $alg eq 'dir' ? $enc : $alg, $what, $op);
+  }
+
+  # Check the imported key even for PEM, DER, key objects and JWKs with
+  # no alg field. Reuse it for the actual operation.
+  if (exists $EC_CURVE_FOR{$alg}) {
+    $key = _prepare_ecc_key($key);
+    my $public = _normalize_ec_jwk($key->export_key_jwk('public', 1));
+    croak "JWS: $alg requires curve $EC_CURVE_FOR{$alg}" unless $public && $public->{crv} eq $EC_CURVE_FOR{$alg};
+  }
+  elsif (exists $AES_KW_LEN{$alg}) {
+    $key = _prepare_oct_key($key);
+    croak "JWE: wrong AES wrapping key length for $alg (expected $AES_KW_LEN{$alg} bytes)"
+      unless length($key) == $AES_KW_LEN{$alg};
+  }
+  return $key;
+}
+
 sub _check_jwk_constraints {
-  # RFC 7517 sections 4.2/4.3/4.4: enforce JWK metadata when the key is supplied as
-  # a JWK hash via 'key', 'kid_keys' or the protected 'jwk' header. For
-  # non-JWK key forms (Crypt::PK::* objects, scalar refs, bare HMAC scalars)
-  # there is no metadata to consult and we silently skip.
-  my ($key, $alg, $what) = @_;   # $what is 'JWS' or 'JWE'
+  # RFC 7517 sections 4.2-4.4. A specific operation selects strict checks.
+  my ($key, $alg, $what, $op) = @_;
   return unless ref $key eq 'HASH';
 
-  # 'alg' (sec 4.4): if present, must match. For JWS the same RSA/EC key can
-  # legitimately verify across different hash sizes within the same family
-  # (PS256 key verifying a PS384 token, ES512 key verifying an ES256 token,
-  # etc.) - see RFC 7520 examples. So JWS matches by family (HS/RS/PS/ES/
-  # EdDSA), while JWE - where a different alg means a different padding or
-  # wrap mechanism, not just a hash size - still requires exact match.
+  if ($op) {
+    for my $field (qw(alg use)) {
+      croak "$what: JWK '$field' must be a string" if exists $key->{$field} && !_is_json_string($key->{$field});
+    }
+    croak "$what: JWK 'key_ops' must be an array" if exists $key->{key_ops} && ref($key->{key_ops}) ne 'ARRAY';
+  }
+
+  # Preserve family matching for legacy JWS verification only.
   if (defined $key->{alg}) {
     my $jwk_alg = $key->{alg};
     my $ok;
-    if ($what eq 'JWS') {
+    if (!$op && $what eq 'JWS') {
       # RFC 9864: Ed25519/Ed448 are EdDSA with the curve spelled out
       my $fam_of = sub { $_[0] =~ /^(HS|RS|PS|ES|EdDSA)/ ? $1 : $_[0] =~ /^Ed(25519|448)$/ ? 'EdDSA' : $_[0] };
       $ok = $fam_of->($jwk_alg) eq $fam_of->($alg);
@@ -363,7 +418,7 @@ sub _check_jwk_constraints {
     croak "$what: JWK 'alg' ($jwk_alg) does not match token alg ($alg)" unless $ok;
   }
 
-  # 'use' (sec 4.2): 'sig' for JWS verify, 'enc' for JWE decrypt
+  # 'use' (sec 4.2): 'sig' for JWS, 'enc' for JWE
   my $expected_use = $what eq 'JWS' ? 'sig' : 'enc';
   if (defined $key->{use} && $key->{use} ne $expected_use) {
     croak "$what: JWK 'use' ($key->{use}) does not allow $expected_use op";
@@ -371,11 +426,19 @@ sub _check_jwk_constraints {
 
   # 'key_ops' (sec 4.3): if present, must include the operation we are about to do
   if (ref $key->{key_ops} eq 'ARRAY') {
-    my @want = $what eq 'JWS' ? ('verify') : ('decrypt', 'unwrapKey', 'deriveKey', 'deriveBits');
-    my %ops  = map { $_ => 1 } @{$key->{key_ops}};
-    my $found = 0;
-    $found ||= $ops{$_} for @want;
-    croak "$what: JWK 'key_ops' [@{$key->{key_ops}}] does not include any of: @want" unless $found;
+    my @want = $op ? ($op) : $what eq 'JWS' ? ('verify') : qw(decrypt unwrapKey deriveKey deriveBits);
+    push @want, 'deriveBits' if $op && $op eq 'deriveKey';
+    my %ops;
+    for my $item (@{$key->{key_ops}}) {
+      if ($op) {
+        croak "$what: JWK 'key_ops' must contain unique strings" unless _is_json_string($item) && !$ops{$item};
+        croak "$what: JWK 'key_ops' conflicts with 'use'" if defined $key->{use} &&
+          ($what eq 'JWS' ? $item =~ /\A(?:encrypt|decrypt|wrapKey|unwrapKey|deriveKey|deriveBits)\z/
+                           : $item =~ /\A(?:sign|verify)\z/);
+      }
+      $ops{$item} = 1 if defined $item;
+    }
+    croak "$what: JWK 'key_ops' does not include any of: @want" unless grep { $ops{$_} } @want;
   }
 
   # EC self-consistency: an EC JWK's 'alg' implies a specific curve per
@@ -384,16 +447,9 @@ sub _check_jwk_constraints {
   # accepted as a historical alias for ES512 (used in some older test
   # vectors and implementations).
   if (($key->{kty} || '') eq 'EC' && defined $key->{alg} && defined $key->{crv}) {
-    my %ec_curve_for = (
-      ES256  => 'P-256',
-      ES256K => 'secp256k1',
-      ES384  => 'P-384',
-      ES512  => 'P-521',
-      ES521  => 'P-521',
-    );
-    if (exists $ec_curve_for{$key->{alg}}) {
-      croak "$what: JWK alg/crv mismatch ($key->{alg} requires $ec_curve_for{$key->{alg}}, got $key->{crv})"
-        if $ec_curve_for{$key->{alg}} ne $key->{crv};
+    if (exists $EC_CURVE_FOR{$key->{alg}}) {
+      croak "$what: JWK alg/crv mismatch ($key->{alg} requires $EC_CURVE_FOR{$key->{alg}}, got $key->{crv})"
+        if $EC_CURVE_FOR{$key->{alg}} ne $key->{crv};
     }
     elsif ($key->{alg} =~ /^ES/) {
       croak "$what: JWK has unknown ECDSA alg '$key->{alg}'";
@@ -406,15 +462,38 @@ sub _check_jwk_constraints {
   }
 }
 
+# Reject configuration errors before trying any General JSON entries.
+# Whether a particular key fits an algorithm is still a per-entry decision.
+sub _check_general_options {
+  my ($what, $args) = @_;
+  for my $arg ($what eq 'JWE' ? qw(accepted_alg accepted_enc) : 'accepted_alg') {
+    my $check = $args->{$arg};
+    next unless ref $check;
+    next if ref($check) eq 'Regexp';
+    croak "JWT: $arg must be Regexp, ARRAY ref of names, or Scalar"
+      unless ref($check) eq 'ARRAY' && !grep { !defined($_) || ref($_) } @$check;
+  }
+  my $type = ref $args->{verify_typ};
+  croak "JWT: verify_typ must be Regexp, Scalar or CODE" if $type && $type ne 'Regexp' && $type ne 'CODE';
+  my $has_key = exists $args->{key} ? defined $args->{key}
+              : exists $args->{kid_keys} || ($what eq 'JWS' && $args->{key_from_jwk_header});
+  croak "$what: missing key" unless $has_key;
+}
+
+# A policy mismatch disqualifies one General JSON entry. Application
+# exceptions must propagate, so run these checks outside the crypto eval.
 sub _check_accepted {
-  my ($what, $value, $check) = @_;
-  return unless defined $check;
+  my ($what, $value, $check, $general) = @_;
+  return 1 unless defined $check;
   my $r = ref $check;
-  if    ($r eq 'Regexp') { croak "JWT: $what '$value' does not match accepted_$what" if $value !~ $check }
-  elsif ($r eq 'ARRAY')  { my %ok = map { $_ => 1 } @$check;
-                           croak "JWT: $what '$value' not in accepted_$what" unless $ok{$value} }
-  elsif (!$r)            { croak "JWT: $what '$value' not accepted_$what" if $value ne $check }
+  my $error;
+  if    ($r eq 'Regexp') { $error = "does not match" if $value !~ $check }
+  elsif ($r eq 'ARRAY')  { $error = "not in" unless grep { $_ eq $value } @$check }
+  elsif (!$r)            { $error = "not" if $value ne $check }
   else                   { croak "JWT: accepted_$what must be Regexp, ARRAY ref, or Scalar (got $r)" }
+  return 1 unless $error;
+  croak "JWT: $what '$value' $error accepted_$what" unless $general;
+  return 0;
 }
 
 sub _normalize_typ {
@@ -431,34 +510,29 @@ sub _is_json_string {
 }
 
 sub _verify_header {
-  my ($header, %args) = @_;
-
-  # currently we only check "typ" header parameter
-  my $check = $args{verify_typ};
-  return if !defined $check;
-
-  if (exists $header->{typ}) {
-    if (ref $check eq 'Regexp') {
-      my $value = $header->{typ};
-      $value = "" if !defined $value;
-      croak "JWT: typ header re check failed" unless $value =~ $check;
-    }
-    elsif (ref $check eq 'CODE') {
-      croak "JWT: typ header code check failed" unless $check->($header->{typ});
-    }
-    elsif (!ref $check) {
-      my $value = $header->{typ};
-      croak "JWT: typ header scalar check failed"
-        unless _is_json_string($value) && _normalize_typ($value) eq _normalize_typ($check);
-    }
-    else {
-      croak "JWT: verify_typ must be Regexp, Scalar or CODE";
-    }
+  my ($header, $check, $general) = @_;
+  return 1 unless defined $check;
+  my $value = $header->{typ};
+  my $error;
+  if (!exists $header->{typ}) {
+    $error = "required but missing";
+  }
+  elsif (ref $check eq 'Regexp') {
+    $error = "re check failed" unless (defined $value ? $value : '') =~ $check;
+  }
+  elsif (ref $check eq 'CODE') {
+    $error = "code check failed" unless $check->($value);
+  }
+  elsif (!ref $check) {
+    $error = "scalar check failed"
+      unless _is_json_string($value) && _normalize_typ($value) eq _normalize_typ($check);
   }
   else {
-    croak "JWT: typ header required but missing"
+    croak "JWT: verify_typ must be Regexp, Scalar or CODE";
   }
-
+  return 1 unless $error;
+  croak "JWT: typ header $error" unless $general;
+  return 0;
 }
 
 sub _check_numeric_date {
@@ -489,12 +563,12 @@ sub _verify_claims {
   }
 
   if (ref($payload) ne 'HASH') {
-    # https://github.com/DCIT/perl-Crypt-JWT/issues/31
-    # payload needs to be decoded into a HASH for checking any verify_XXXX
-    for my $claim (qw(exp nbf iat iss sub aud jti)) {
-      if (defined $args{"verify_$claim"} && $args{"verify_$claim"} != 0) {
-        croak "JWT: cannot check verify_$claim (payload not decoded JSON/HASH)";
-      }
+    for my $arg (qw(verify_exp verify_nbf verify_iat)) {
+      croak "JWT: cannot check $arg (payload not decoded JSON/HASH)" if $args{$arg};
+    }
+    # A defined matcher, including '' or '0', always requires a claim.
+    for my $arg (qw(verify_iss verify_sub verify_aud verify_jti)) {
+      croak "JWT: cannot check $arg (payload not decoded JSON/HASH)" if defined $args{$arg};
     }
     croak "JWT: cannot check verify_claims (payload not decoded JSON/HASH)" if $other && %$other;
     return; # nothing to check
@@ -645,22 +719,33 @@ sub _payload_enc {
   return $payload;
 }
 
+# Backends differ in whether they allow top-level JSON scalars by default.
+my $payload_json = JSON->new->utf8->allow_nonref;
+
 sub _payload_dec {
   my ($payload, $decode_payload) = @_;
   return $payload if defined $decode_payload && $decode_payload == 0;
-  my $de = $payload;
-  $de = eval { decode_json($de) };
-  if ($decode_payload) {
-    croak "JWT: payload not a valid JSON" unless $de;
-    return $de;
-  }
-  else {
-    return defined $de ? $de : $payload;
-  }
+  local $@;
+  my $decoded = eval { $payload_json->decode($payload) };
+  croak "JWT: payload not a valid JSON" if $decode_payload && $@;
+  # Explicit JSON decoding maps null to undef. Auto mode preserves its bytes.
+  return $decoded if $decode_payload || defined $decoded;
+  return $payload;
+}
+
+sub _pbes2_iterations {
+  my ($p2c, $budget) = @_;
+  # RFC 7518 section 4.8.1.2 requires an integer. Older tokens used
+  # quoted decimal counts. CryptX takes a signed int.
+  croak "JWE: invalid p2c" unless defined $p2c && !ref($p2c) && $p2c =~ /\A[0-9]+\z/
+                              && $p2c >= 1 && $p2c <= $MAX_PBES2_ITER && $p2c <= 0x7fffffff;
+  $p2c = int($p2c);
+  croak "JWE: PBES2 iteration budget exceeded" if $budget && ($$budget -= $p2c) < 0;
+  return $p2c;
 }
 
 sub _encrypt_jwe_cek {
-  my ($key, $hdr, $out, $cek) = @_;
+  my ($key, $hdr, $out, $cek, $budget) = @_;
   my $alg = $hdr->{alg};
   my $enc = $hdr->{enc};
   my $cek_len = _enc_cek_len($enc);
@@ -691,20 +776,18 @@ sub _encrypt_jwe_cek {
     $out->{iv}  = encode_b64u($i);
     return ($cek, $ecek);
   }
-  elsif ($alg =~ /^PBES2-HS(512|384|256)\+A(128|192|256)KW$/) {
-    my $len = looks_like_number($hdr->{p2s}) && $hdr->{p2s} >= 8 && $hdr->{p2s} <= 9999 ? $hdr->{p2s} : 16;
+  elsif ($alg =~ /\APBES2-/) {
+    my $len = exists $hdr->{p2s} ? $hdr->{p2s} : 16;
+    croak "JWE: invalid p2s length" unless defined $len && !ref($len) && $len =~ /\A[0-9]+\z/
+                                      && $len >= 8 && $len <= 9999;
+    my $iter = _pbes2_iterations(exists $hdr->{p2c} ? $hdr->{p2c} : 5000, $budget);
     my $salt = random_bytes($len);
-    # RFC 7518 section 4.8.1.2 requires a JSON integer. CryptX takes a signed int.
-    my $iter = defined $hdr->{p2c} ? $hdr->{p2c} : 5000;
-    croak "JWE: invalid p2c" unless looks_like_number($iter) && $iter >= 1
-                                && $iter <= 0x7fffffff && $iter == int($iter);
-    $iter = int($iter);
     $ecek = pbes2_key_wrap(_prepare_oct_key($key), $cek, $alg, $salt, $iter);
     $out->{p2s} = encode_b64u($salt);
     $out->{p2c} = $iter;
     return ($cek, $ecek);
   }
-  elsif ($alg =~ /\A$RSA_JWE_ALG\z/) {
+  elsif ($alg =~ /\ARSA/) {
     $key = _prepare_rsa_key($key);
     $ecek = rsa_key_wrap($key, $cek, $alg);
     return ($cek, $ecek);
@@ -721,9 +804,7 @@ sub _encrypt_jwe_cek {
 sub _enc_cek_len {
   my ($enc) = @_; # returns CEK length in bytes
   $enc = '' unless defined $enc;
-  return $1/8   if $enc =~ /\AA(128|192|256)GCM\z/;
-  return 2*$1/8 if $enc =~ /\AA(128|192|256)CBC-HS(256|384|512)\z/ && $2 == 2*$1;
-  croak "JWE: unsupported enc '$enc'";
+  return Crypt::KeyWrap::_cek_len($enc) || croak "JWE: unsupported enc '$enc'";
 }
 
 sub _decrypt_jwe_cek {
@@ -731,6 +812,7 @@ sub _decrypt_jwe_cek {
   my $alg = $hdr->{alg};
   my $enc = $hdr->{enc};
   my $cek_len = _enc_cek_len($enc);
+  croak "JWE: unknown alg '$alg'" unless $JWE_ALG{$alg};
 
   if ($alg eq 'dir') {
     return _prepare_oct_key($key);
@@ -741,19 +823,15 @@ sub _decrypt_jwe_cek {
   elsif ($alg =~ /^A(128|192|256)GCMKW$/) {
     return gcm_key_unwrap(_prepare_oct_key($key), $ecek, decode_b64u($hdr->{tag}), decode_b64u($hdr->{iv}));
   }
-  elsif ($alg =~ /^PBES2-HS(512|384|256)\+A(128|192|256)KW$/) {
-    # RFC 7518 section 4.8.1. Older Crypt::JWT versions also emitted quoted integer counts.
-    my ($p2c, $p2s) = @$hdr{qw(p2c p2s)};
-    croak "JWE: invalid p2c" unless defined $p2c && !ref($p2c) && $p2c =~ /\A[0-9]+\z/
-                                && $p2c >= 1 && $p2c <= $MAX_PBES2_ITER
-                                && $p2c <= 0x7fffffff && $p2c == int($p2c);
+  elsif ($alg =~ /\APBES2-/) {
+    my $p2s = $hdr->{p2s};
     croak "JWE: invalid p2s" unless _is_json_string($p2s) && $p2s =~ /\A[A-Za-z0-9_-]+\z/;
     my $salt = decode_b64u($p2s);
     croak "JWE: invalid p2s" unless defined $salt && length($salt) >= 8 && encode_b64u($salt) eq $p2s;
-    croak "JWE: PBES2 iteration budget exceeded" if $budget && ($$budget -= $p2c) < 0;
+    my $p2c = _pbes2_iterations($hdr->{p2c}, $budget);
     return pbes2_key_unwrap(_prepare_oct_key($key), $ecek, $alg, $salt, $p2c);
   }
-  elsif ($alg =~ /\A$RSA_JWE_ALG\z/) {
+  elsif ($alg =~ /\ARSA/) {
     $key = _prepare_rsa_key($key);
     return rsa_key_unwrap($key, $ecek, $alg) if $alg ne 'RSA1_5';
     # RFC 7516 sec 11.5: on any RSA1_5 failure go on with a random CEK (no padding oracle)
@@ -874,6 +952,7 @@ sub _encode_jwe {
   $payload = _payload_zip($payload, $protected, $args{zip}) if $args{zip};
 
   my ($cek, @recipients);
+  my $budget = $MAX_PBES2_ITER;
   for my $recipient (@{ $general ? $args{recipients} : [\%args] }) {
     croak "JWE: missing 'key'" unless $recipient->{key};
     my $key = defined $recipient->{keypass} ? [$recipient->{key}, $recipient->{keypass}] : $recipient->{key};
@@ -885,8 +964,9 @@ sub _encode_jwe {
     $params->{alg} = $recipient->{alg};
     _check_disjoint_headers('JWE', $protected, $header, $shared);
     my $merged = $general ? { %$protected, %$shared, %$header } : $protected;
+    $key = _strict_key($key, $recipient->{alg}, 'encrypt', $enc) if $args{strict_key_policy};
     my $ecek;
-    ($cek, $ecek) = _encrypt_jwe_cek($key, $merged, $params, $cek);
+    ($cek, $ecek) = _encrypt_jwe_cek($key, $merged, $params, $cek, $general ? \$budget : undef);
     _check_disjoint_headers('JWE', $protected, $header, $shared);
     my $entry = {};
     $entry->{encrypted_key} = encode_b64u($ecek) if length $ecek;
@@ -914,11 +994,7 @@ sub _decrypt_recipient {
   my ($header, $encrypted_key, $aad, $ct, $iv, $tag, $args, $budget) = @_;
   my $alg = $header->{alg};
   my $enc = $header->{enc};
-  _check_accepted('alg', $alg, $args->{accepted_alg});
-  _check_accepted('enc', $enc, $args->{accepted_enc});
   my $key = _resolve_key('JWE', $header, undef, $args);
-  # A direct key's JWK alg designates the content encryption algorithm.
-  _check_jwk_constraints($key, $alg eq 'dir' ? $enc : $alg, 'JWE');
   my $ecek = decode_b64u($encrypted_key);
   croak "JWE: invalid ecek part" if $encrypted_key && !$ecek;
   if ($budget && $alg =~ /GCMKW\z/) {
@@ -985,22 +1061,24 @@ sub _decode_jwe {
   $args{kid_keys} = _index_kid_keys($args{kid_keys}) if exists $args{kid_keys} && !exists $args{key};
   my ($header, $payload);
   if ($general) {
+    _check_general_options('JWE', \%args);
     my $len = _enc_cek_len($enc);
     my $gcm = $enc =~ /GCM\z/;
     croak "JWE: invalid iv or tag length" unless length($iv) == ($gcm ? 12 : 16)
                                           && length($tag) == ($gcm ? 16 : $len / 2);
     my $budget = $MAX_PBES2_ITER;
+    croak "JWE: no matching recipient or authentication failed"
+      unless _check_accepted('enc', $enc, $args{accepted_enc}, $general);
     for my $candidate (@candidates) {
+      my $alg = $candidate->[0]{alg};
+      next unless $JWE_ALG{$alg} && _check_accepted('alg', $alg, $args{accepted_alg}, $general);
       # A successful unwrap alone does not authenticate the ciphertext.
       # Do not expose recipient-specific cryptographic errors.
       my $ok = eval {
-        my $alg = $candidate->[0]{alg};
-        croak "JWE: unsupported alg" unless $alg =~ /\A$JWE_ALG\z/;
         $payload = _decrypt_recipient(@$candidate, $aad, $ct, $iv, $tag, \%args, \$budget);
-        _verify_header($candidate->[0], %args);
         1;
       };
-      next unless $ok;
+      next unless $ok && _verify_header($candidate->[0], $args{verify_typ}, $general);
       $header = $candidate->[0];
       last;
     }
@@ -1008,12 +1086,14 @@ sub _decode_jwe {
   }
   else {
     $header = $candidates[0][0];
+    _check_accepted('alg', $header->{alg}, $args{accepted_alg});
+    _check_accepted('enc', $header->{enc}, $args{accepted_enc});
     $payload = _decrypt_recipient(@{$candidates[0]}, $aad, $ct, $iv, $tag, \%args);
   }
   $payload = _payload_unzip($payload, $header->{zip}) if $header->{zip};
   $payload = _payload_dec($payload, $args{decode_payload});
   _verify_claims($payload, %args);
-  _verify_header($header, %args) unless $general;
+  _verify_header($header, $args{verify_typ}) unless $general;
   return ($header, $payload);
 }
 
@@ -1139,6 +1219,8 @@ sub _check_jws_text {
 
 sub _encode_jws {
   my %args = @_;
+  croak "JWS: enc, aad and shared_unprotected_headers require JWE"
+    if exists $args{enc} || exists $args{aad} || exists $args{shared_unprotected_headers};
   my $general = exists $args{signatures};
   my $compact = $args{serialization} eq 'compact';
   my $payload = $args{payload};
@@ -1182,6 +1264,7 @@ sub _encode_jws {
     _check_disjoint_headers('JWS', $protected, $header);
     my $encoded = encode_b64u(encode_json($protected));
     my $key = defined $signer->{keypass} ? [$signer->{key}, $signer->{keypass}] : $signer->{key};
+    $key = _strict_key($key, $alg, 'sign') if $args{strict_key_policy} && $alg ne 'none';
     my $sig = _sign_jws($encoded, $signing_payload, $alg, $key);
     return "$encoded.$part.$sig" if $compact;
     my $entry = { protected => $encoded, signature => $sig };
@@ -1196,8 +1279,6 @@ sub _encode_jws {
 sub _verify_jws_entry {
   my ($entry, $protected, $header, $part, $args) = @_;
   my $alg = $header->{alg};
-  croak "JWS: missing header 'alg'" unless $alg;
-  _check_accepted('alg', $alg, $args->{accepted_alg});
   if ($alg eq 'none') {
     croak "JWS: alg 'none' not allowed" unless $args->{allow_none};
     croak "JWS: alg 'none' expects no signature" if length($entry->{signature});
@@ -1205,7 +1286,6 @@ sub _verify_jws_entry {
   }
   croak "JWS: unsupported alg '$alg'" unless $alg =~ /\A$JWS_ALG\z/;
   my $key = _resolve_key('JWS', $header, $protected, $args);
-  _check_jwk_constraints($key, $alg, 'JWS');
   croak "JWS: invalid signature" unless _verify_jws($entry->{protected}, $part, $entry->{signature}, $alg, $key);
 }
 
@@ -1271,23 +1351,28 @@ sub _decode_jws {
       && ($general || ($candidates[0][2]{alg} || '') ne 'none')) {
     $args{kid_keys} = _index_kid_keys($args{kid_keys});
   }
+  _check_general_options('JWS', \%args) if $general;
   my @verified;
   for my $candidate (@candidates) {
     my ($entry, $protected, $header) = @$candidate;
     if (!$general) {
-      _verify_jws_entry(@$candidate, $part, \%args) unless $args{ignore_signature};
+      unless ($args{ignore_signature}) {
+        croak "JWS: missing header 'alg'" unless $header->{alg};
+        _check_accepted('alg', $header->{alg}, $args{accepted_alg});
+        _verify_jws_entry(@$candidate, $part, \%args);
+      }
     }
     else {
       my $kid = $header->{kid};
       next if $policy eq 'required' && (!defined($kid) || !exists $required{$kid});
-      my $valid = eval {
+      my $valid = _check_accepted('alg', $header->{alg}, $args{accepted_alg}, $general) && eval {
         _check_jws_crit($protected);
         croak "JWS: alg 'none' not allowed" if $header->{alg} eq 'none';
         _check_b64u('signature', $entry->{signature});
         _verify_jws_entry(@$candidate, $part, \%args);
-        _verify_header($header, %args);
         1;
       };
+      $valid &&= _verify_header($header, $args{verify_typ}, $general);
       croak "JWS: signature verification failed" if !$valid && $policy eq 'all';
       next unless $valid;
       delete $required{$kid} if $policy eq 'required';
@@ -1305,7 +1390,7 @@ sub _decode_jws {
   $args{decode_payload} = 0 if ($unencoded || $detached) && !defined $args{decode_payload};
   $payload = _payload_dec($payload, $args{decode_payload});
   _verify_claims($payload, %args);
-  _verify_header($verified[0], %args) unless $general;
+  _verify_header($verified[0], $args{verify_typ}) unless $general;
   return ($policy eq 'any' ? $verified[0] : \@verified, $payload);
 }
 
@@ -1322,10 +1407,6 @@ sub _check_general_args {
   for my $arg (@per_entry) {
     croak "JWT: specify '$arg' inside '$name'" if exists $args->{$arg};
   }
-  if ($jws) {
-    croak "JWS: enc, aad and shared_unprotected_headers require JWE"
-      if grep { exists $args->{$_} } qw(enc aad shared_unprotected_headers);
-  }
   my %allowed = map { $_ => 1 } @per_entry;
   for my $entry (@$entries) {
     for my $arg (keys %$entry) {
@@ -1334,7 +1415,7 @@ sub _check_general_args {
     my $alg = $entry->{alg};
     croak "JWT: missing 'alg' in '$name'" unless defined $alg && !ref($alg);
     croak "JWT: unexpected alg '$alg' in '$name'"
-      unless $jws ? $alg =~ /\A$JWS_ALG\z/ : $alg =~ /\A$JWE_ALG\z/;
+      unless $jws ? $alg =~ /\A$JWS_ALG\z/ : $JWE_ALG{$alg};
     croak "JWE: '$alg' requires a single recipient"
       if !$jws && @$entries > 1 && ($alg eq 'dir' || $alg eq 'ECDH-ES');
   }
@@ -1354,7 +1435,7 @@ sub encode_jwt {
       if exists $args{signatures} || exists $args{recipients};
     croak "JWT: missing 'alg'" unless $args{alg};
     my $jws = $args{alg} eq 'none' || $args{alg} =~ /\A$JWS_ALG\z/;
-    croak "JWT: unexpected alg '$args{alg}'" unless $jws || $args{alg} =~ /\A$JWE_ALG\z/;
+    croak "JWT: unexpected alg '$args{alg}'" unless $jws || $JWE_ALG{$args{alg}};
     if ($ser eq 'compact') {
       my @invalid = $jws ? 'unprotected_headers' : qw(unprotected_headers shared_unprotected_headers aad);
       for my $name (@invalid) {
@@ -1549,6 +1630,9 @@ message, or a requested claim check fails.
 Claim checks operate on a decoded JSON object (a Perl hash reference).
 By default, C<decode_jwt> checks C<exp> and C<nbf> when present and ignores
 C<iat>. Use C<verify_exp =E<gt> 1> to require an expiration time.
+If the payload is not a decoded object, requiring a timestamp or setting
+any defined C<verify_iss>, C<verify_sub>, C<verify_aud> or C<verify_jti>
+check causes an error. This includes matching against C<''> or C<'0'>.
 
 L<RFC 7519 sections 4.1.4-4.1.6|https://www.rfc-editor.org/rfc/rfc7519.html#section-4.1.4>
 require C<exp>, C<nbf> and C<iat> to be JSON numbers representing seconds
@@ -1603,6 +1687,11 @@ also set C<accepted_enc>.
 An explicit C<key> takes precedence over C<kid_keys>, which takes precedence
 over C<key_from_jwk_header>. A list of required signers in C<verify_signatures>
 requires C<kid_keys> and forbids an explicit C<key>.
+
+=item strict_key_policy
+
+B<Since: 0.040> Set to C<1> to check the selected key against the exact
+algorithm and operation. Disabled by default. See L</Strict key policy>.
 
 =item keypass
 
@@ -1765,8 +1854,10 @@ three serializations. Do not enable this option for JWTs.
 C<0> returns the payload as octets. Use this when the exact bytes matter.
 Claim checks require a decoded hash reference.
 
-C<1> requires JSON decoding. Use this for a JWT claims object or a JSON array.
-A decoding error or a Perl false result causes an exception.
+C<1> requires valid JSON and croaks on a decoding error. B<Since: 0.040>
+this accepts JSON scalars as well as objects and arrays. JSON C<null>
+returns Perl C<undef>. A successful call can also return C<0>, an empty
+string or a JSON false value. Check C<$@> after C<eval> to detect errors.
 
 C<undef> (default) tries to decode JSON and falls back to octets if decoding
 fails or returns C<undef>. With C<detached_payload> or
@@ -1873,6 +1964,11 @@ By default (C<undef>), this check is disabled.
 A code reference receives the original C<typ> value and must return true.
 A regular expression must match the original value.
 
+In General JSON, this check runs only after a signature verifies or a
+recipient authenticates the ciphertext. A false result disqualifies that
+entry. An exception from the callback stops decoding and propagates to
+the caller, even if another signature or recipient could match.
+
 For a scalar check, C<typ> must be a JSON string. Since 0.040, C<decode_jwt> lowercases
 both strings for comparison and adds C<application/> to each value that has
 no slash. For example, C<verify_typ =E<gt> 'JWT'> accepts C<jwt> and
@@ -1941,6 +2037,10 @@ arbitrary bytes, including binary data and periods.
 
 Mandatory. Specify the algorithm at the top level for compact and flattened
 serialization, or in each signature or recipient for General JSON.
+
+B<Since: 0.040> All JWS serializations reject the JWE-only options C<enc>,
+C<aad> and C<shared_unprotected_headers>. Omit these options when signing,
+even if their values are empty or C<undef>.
 
 For JWE, C<alg> selects how the recipient obtains the content encryption
 key (CEK). The following key sizes are in bytes.
@@ -2042,6 +2142,12 @@ Supply a key to sign a JWS or encrypt a JWE. Use the signer's private
 key for asymmetric signatures and the recipient's public key for asymmetric
 encryption. C<none> needs no key. See L<Key formats|/KEY FORMATS>.
 
+=item strict_key_policy (signing or encryption)
+
+B<Since: 0.040> Set to C<1> to apply L</Strict key policy> to every
+signer or recipient. Supply this option at the top level, including for
+General JSON. Disabled by default.
+
 =item keypass (private key password)
 
 Optional password for an encrypted private key supplied by reference
@@ -2057,6 +2163,8 @@ C<alg =E<gt> 'none'> in compact or flattened serialization.
 
 Optional hash reference of additional protected header parameters.
 For example, set C<kid> to let the verifier select a key with C<kid_keys>.
+B<Since: 0.040> C<encode_jwt> requires C<kid> to be a JSON string in both
+protected and unprotected headers. Quote numeric IDs, for example C<'123'>.
 
    my $token = encode_jwt(payload => $claims, key => $rsa_private,
                           alg => 'RS256', extra_headers => { kid => 'key1' });
@@ -2065,7 +2173,9 @@ For ECDH-ES, supply C<apu> and C<apv> as unpadded base64url strings.
 For PBES2, C<p2s> on input specifies the length of the random salt in
 bytes (8 to 9999, default 16). C<encode_jwt> replaces it with the
 base64url-encoded salt. C<p2c> is a positive integer iteration count
-(default 5000, maximum 2147483647).
+(default 5000). The count must fit both C<$Crypt::JWT::MAX_PBES2_ITER>
+and a signed 32-bit integer. Omit a parameter to use its default.
+Invalid counts and salt lengths cause an exception.
 
    my $token = encode_jwt(
      payload => $claims, key => $password, alg => 'PBES2-HS512+A256KW',
@@ -2073,7 +2183,7 @@ base64url-encoded salt. C<p2c> is a positive integer iteration count
    );
 
 B<Since: 0.040> C<encode_jwt> writes C<p2c> as a JSON integer even if
-supplied as a numeric string. C<decode_jwt> also accepts legacy counts
+supplied as a decimal digit string. C<decode_jwt> also accepts legacy counts
 written as decimal digit strings. It requires a positive count within
 C<$Crypt::JWT::MAX_PBES2_ITER> and at least eight decoded bytes in C<p2s>
 (L<RFC 7518 section 4.8.1|https://www.rfc-editor.org/rfc/rfc7518.html#section-4.8.1>).
@@ -2254,7 +2364,7 @@ B<Warning> Passing public key bytes as a bare scalar allows them to be
 used as an HMAC secret if the verifier also accepts HMAC algorithms.
 Use a reference such as C<\$pem> and set C<accepted_alg>.
 
-When verifying or decrypting with a JWK hash (including a JWK Set or
+By default, when verifying or decrypting with a JWK hash (including a JWK Set or
 protected C<jwk> header), C<decode_jwt> checks the optional C<use>,
 C<key_ops> and C<alg> metadata. C<use> must be C<sig> for JWS or C<enc>
 for JWE. A C<key_ops> array must allow C<verify> for JWS or at least one
@@ -2264,6 +2374,38 @@ For JWS, a JWK's C<alg> must match the algorithm family (HS, RS, PS, ES
 or EdDSA). For JWE it must match C<alg> exactly, except that C<dir> uses
 C<enc> for this check. Set C<accepted_alg> and, for JWE, C<accepted_enc>
 to enforce the exact algorithms you expect.
+
+=head2 Strict key policy
+
+B<Since: 0.040> Both functions accept C<strict_key_policy =E<gt> 1>.
+This checks each key used for a cryptographic operation, including JWKs
+passed as hashes or JSON references, selected from C<kid_keys> or read
+from a protected C<jwk> header.
+
+   my $token = encode_jwt(payload => $claims, alg => 'RS256',
+                          key => $private_jwk, strict_key_policy => 1);
+   my $data = decode_jwt(token => $token, accepted_alg => 'RS256',
+                         key => $public_jwk, strict_key_policy => 1);
+
+The JWK metadata fields remain optional. If present, C<alg> must match
+exactly, including the distinction between C<EdDSA>, C<Ed25519> and
+C<Ed448>. For C<dir>, C<alg> on the key must match the JWE C<enc>.
+C<use> must be C<sig> for JWS or C<enc> for JWE. C<key_ops> must be an
+array of unique strings consistent with C<use> and permit the operation
+below (L<RFC 7517 sections 4.2-4.4|https://www.rfc-editor.org/rfc/rfc7517.html#section-4.2>).
+
+ Key use                   encode_jwt               decode_jwt
+ ------------------------  -----------------------  -----------------------
+ JWS                       sign                     verify
+ JWE dir                   encrypt                  decrypt
+ JWE ECDH-ES variants      deriveKey or deriveBits  deriveKey or deriveBits
+ JWE AES, RSA or PBES2     wrapKey                  unwrapKey
+
+For every key format, the ECDSA curve and AES wrapping key length must
+match the algorithm. The legacy C<P-256K> spelling of C<secp256k1>
+remains accepted. Keep setting C<accepted_alg> and, for JWE,
+C<accepted_enc> when decoding. This option leaves the configured
+L<key-strength minimums|/Key-strength minimums> unchanged.
 
 =head1 SECURITY CONSIDERATIONS
 
@@ -2277,8 +2419,9 @@ C<encode_jwt> or C<decode_jwt>.
 =item C<$Crypt::JWT::MAX_PBES2_ITER> (default C<3_000_000>)
 
 B<Since: 0.038> Maximum accepted PBES2 C<p2c> (iteration count) on decode.
-B<Since: 0.040> For General JWE this limit also applies to the sum of
-iterations across attempted recipients.
+B<Since: 0.040> The same limit applies on encode. For General JWE the
+limit covers the sum across all PBES2 recipients on encode and across
+attempted PBES2 recipients on decode.
 
 =item C<$Crypt::JWT::MAX_JOSE_ENTRIES> (default C<64>)
 
@@ -2292,8 +2435,9 @@ memory blow-up from "zip-bomb" tokens. B<Since: 0.038>
 
 =item C<$Crypt::JWT::MIN_HMAC_KEY_LEN> (default C<4>)
 
-Minimum HMAC key length (bytes) for HS256/384/512. See
-L<Key-strength minimums|/Key-strength minimums> for the sizes required by RFC 7518.
+Minimum HMAC key length in bytes for signing and verification. The default
+preserves backward compatibility. See L<Key-strength minimums|/Key-strength minimums>
+for the sizes required by RFC 7518.
 B<Since: 0.038>
 
 =item C<$Crypt::JWT::MIN_RSA_BITS> (default C<2048>)
@@ -2306,12 +2450,16 @@ B<Since: 0.038>
 
 =head2 Key-strength minimums
 
-B<HMAC> Use a randomly generated key of at least 32 bytes for C<HS256>,
-48 bytes for C<HS384> or 64 bytes for C<HS512>
-(L<RFC 7518 section 3.2|https://www.rfc-editor.org/rfc/rfc7518.html#section-3.2>).
-For backward compatibility, the default C<$Crypt::JWT::MIN_HMAC_KEY_LEN>
-is only 4 bytes. This single limit applies to all three algorithms on
-both signing and verification.
+B<HMAC> Crypt::JWT intentionally keeps C<$Crypt::JWT::MIN_HMAC_KEY_LEN>
+at 4 bytes by default so existing applications can continue to sign and
+verify tokens with legacy keys. B<This default is below the minimum key
+lengths required by L<RFC 7518 section 3.2|https://www.rfc-editor.org/rfc/rfc7518.html#section-3.2>.>
+Enabling C<strict_key_policy> leaves this limit unchanged.
+
+Use randomly generated keys of at least 32 bytes for C<HS256>, 48 bytes
+for C<HS384> or 64 bytes for C<HS512>. The module applies one limit to
+all three algorithms. To enforce a minimum that covers all three, set
+C<$Crypt::JWT::MIN_HMAC_KEY_LEN> to C<64> at startup.
 
 B<RSA> The default C<$Crypt::JWT::MIN_RSA_BITS> is 2048. It applies to
 signing, verification, key encryption and key decryption.

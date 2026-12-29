@@ -68,4 +68,11 @@ my $kek_private=Crypt::PK::ECC->new(\'{"kty":"EC","crv":"P-256","x":"BHId3zoDv6p
   is($unw, $cek, "wrap+unwrap ECDH-ES+A256KW");
 }
 
+for my $alg ('ECDH-ES', 'A256KW', 'ECDH-ES+A256GCMKW', "ECDH-ES+A256KW\n") {
+  eval { ecdhaes_key_wrap($kek_private, 'k' x 16, $alg) };
+  like($@, qr/ecdhaes_key_wrap: invalid alg/, 'reject unsupported ECDH key wrapping algorithm');
+  eval { ecdhaes_key_unwrap($kek_private, '', $alg, undef) };
+  like($@, qr/ecdhaes_key_unwrap: invalid alg/, 'reject unsupported alg before importing epk');
+}
+
 done_testing;

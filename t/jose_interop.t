@@ -90,6 +90,26 @@ for my $bad (0, -1, 1.5, 'abc', '2147483648') {
   like($@, qr/JWE: invalid p2c/, "reject invalid p2c '$bad'");
 }
 
+{
+  local $Crypt::JWT::MAX_PBES2_ITER = 100;
+  for my $bad (101, undef, JSON::true, [], '1e1') {
+    eval { encode_jwt(%pbes, extra_headers => {p2c => $bad}) };
+    like($@, qr/invalid p2c/, 'reject out-of-policy count ' . encode_json([$bad]));
+  }
+  eval { encode_jwt(%pbes) };
+  like($@, qr/invalid p2c/, 'the default count must also fit the budget');
+  for my $bad (7, 8.5, 10000, 'bad', undef, [], JSON::true) {
+    eval { encode_jwt(%pbes, extra_headers => {p2c => 100, p2s => $bad}) };
+    like($@, qr/invalid p2s/, 'reject invalid salt length ' . encode_json([$bad]));
+  }
+  for my $len (8, '9999', undef) {
+    my $token = encode_jwt(%pbes, extra_headers => {p2c => '100', defined $len ? (p2s => $len) : ()});
+    my ($header, $data) = decode_jwt(token => $token, key => $key, decode_header => 1);
+    is(length(decode_b64u($header->{p2s})), $len || 16, 'PBES2 salt length');
+    is($data, 'test', 'PBES2 round trip at iteration limit');
+  }
+}
+
 for my $aad ('', '0') {
   my $token = encode_jwt(%dir, serialization => 'flattened', aad => $aad, payload => 'test');
   my $jwe = decode_json($token);
@@ -122,6 +142,27 @@ for my $jwk (@{$jwks->{keys}}) {
   for my $where (qw(extra_headers unprotected_headers shared_unprotected_headers)) {
     my $token = encode_jwt(%flat, key => $jwk, $where => {kid => $kid});
     check_payload("flattened JWE kid '$kid' in $where", 'test', token => $token, kid_keys => $jwks);
+  }
+  for my $args (
+    {signatures => [{alg => 'HS256', key => $jwk, extra_headers => {kid => $kid}}]},
+    {enc => 'A128GCM', recipients => [{alg => 'dir', key => $jwk, unprotected_headers => {kid => $kid}}]},
+  ) {
+    my $token = encode_jwt(%$args, serialization => 'general', payload => 'test');
+    check_payload("General JSON kid '$kid'", 'test', token => $token, kid_keys => $jwks, serialization => 'general');
+  }
+}
+
+for my $bad (123, 0, undef, JSON::false, [], {}) {
+  my $header = {kid => $bad};
+  for my $args (
+    {alg => 'HS256', key => $key, extra_headers => $header},
+    {%flat, unprotected_headers => $header},
+    {serialization => 'general', signatures => [{alg => 'HS256', key => $key, unprotected_headers => $header}]},
+    {serialization => 'general', enc => 'A128GCM', recipients => [{alg => 'dir', key => $key, unprotected_headers => $header}]},
+    {serialization => 'general', enc => 'A128GCM', recipients => [{alg => 'dir', key => $key}], shared_unprotected_headers => $header},
+  ) {
+    eval { encode_jwt(%$args, payload => 'test') };
+    like($@, qr/invalid 'kid'/, 'reject non-string kid in ' . ($args->{serialization} || 'compact') . ' header');
   }
 }
 

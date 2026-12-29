@@ -201,33 +201,29 @@ sub gcm_key_unwrap {
 
 # PBES2/PBKDF2 KW - https://tools.ietf.org/html/rfc7518#section-4.8
 
+my %PBES2_PARAMS = (
+  'PBES2-HS256+A128KW' => ['SHA256', 16],
+  'PBES2-HS384+A192KW' => ['SHA384', 24],
+  'PBES2-HS512+A256KW' => ['SHA512', 32],
+);
+
+sub _pbes2_kek {
+  my ($where, $password, $alg, $salt, $iter) = @_;
+  my $params = defined($alg) && $PBES2_PARAMS{$alg} or croak "$where: invalid alg";
+  return pbkdf2($password, $alg."\x00".$salt, $iter, @$params);
+}
+
 sub pbes2_key_wrap {
   my ($kek, $pt_data, $alg, $salt, $iter) = @_;
-  my ($hash_name, $len);
-  if ($alg =~ /^PBES2-HS(256|384|512)\+A(128|192|256)KW$/) {
-    $hash_name = "SHA$1";
-    $len = $2/8;
-    my $aes_key = pbkdf2($kek, $alg."\x00".$salt, $iter, $hash_name, $len);
-    # RFC 7518 sec 4.8 wraps via "AES Key Wrap algorithm specified in RFC 3394"
-    my $ct_data = aes_key_wrap($aes_key, $pt_data, 'AES', 0);
-    return $ct_data;
-  }
-  croak "pbes2_key_wrap: invalid alg '$alg'";
-  return undef;
+  my $aes_key = _pbes2_kek('pbes2_key_wrap', $kek, $alg, $salt, $iter);
+  # RFC 7518 sec 4.8 wraps via the AES Key Wrap algorithm in RFC 3394.
+  return aes_key_wrap($aes_key, $pt_data, 'AES', 0);
 }
 
 sub pbes2_key_unwrap {
   my ($kek, $ct_data, $alg, $salt, $iter) = @_;
-  my ($hash_name, $len);
-  if ($alg =~ /^PBES2-HS(256|384|512)\+A(128|192|256)KW$/) {
-    $hash_name = "SHA$1";
-    $len = $2/8;
-    my $aes_key = pbkdf2($kek, $alg."\x00".$salt, $iter, $hash_name, $len);
-    my $pt_data = aes_key_unwrap($aes_key, $ct_data, 'AES', 0);
-    return $pt_data;
-  }
-  croak "pbes2_key_unwrap: invalid alg '$alg'";
-  return undef;
+  my $aes_key = _pbes2_kek('pbes2_key_unwrap', $kek, $alg, $salt, $iter);
+  return aes_key_unwrap($aes_key, $ct_data, 'AES', 0);
 }
 
 # RSA KW
@@ -301,58 +297,58 @@ sub _ecdh_import_ephemeral {
   return $class->new(ref $epk ? $epk : \$epk);
 }
 
+# RFC 7518 section 4.6.2 selects the derived length by enc for direct
+# agreement and by alg for key wrapping. Crypt::JWT uses the same tables.
+my %CEK_LEN = (
+  A128GCM => 16, A192GCM => 24, A256GCM => 32,
+  'A128CBC-HS256' => 32, 'A192CBC-HS384' => 48, 'A256CBC-HS512' => 64,
+);
+my %ECDH_KW_LEN = (
+  'ECDH-ES+A128KW' => 16, 'ECDH-ES+A192KW' => 24, 'ECDH-ES+A256KW' => 32,
+);
+
+sub _cek_len {
+  my ($enc) = @_;
+  return defined($enc) ? $CEK_LEN{$enc} : undef;
+}
+
+sub _wrap_algorithms {
+  return (keys %RSA_PARAMS, keys %PBES2_PARAMS, keys %ECDH_KW_LEN);
+}
+
 sub ecdh_key_wrap {
   my ($kek_public, $enc, $apu, $apv) = @_;
+  my $len = _cek_len($enc) or croak "ecdh_key_wrap: invalid enc";
   my $ephemeral = _ecdh_generate_ephemeral($kek_public, 'ecdh_key_wrap');
-  my $encryption_key_size = 256;
-  if ($enc =~ /^A(128|192|256)CBC-HS/) {
-    $encryption_key_size = $1*2;
-  }
-  if ($enc =~ /^A(128|192|256)GCM/) {
-    $encryption_key_size = $1;
-  }
   my $shared_secret = $ephemeral->shared_secret($kek_public);
-  my $ct_data = _concat_kdf('SHA256', $encryption_key_size/8, $shared_secret, $enc, $apu, $apv);
+  my $ct_data = _concat_kdf('SHA256', $len, $shared_secret, $enc, $apu, $apv);
   return ($ct_data, $ephemeral->export_key_jwk('public'));
 }
 
 sub ecdh_key_unwrap {
   my ($kek_private, $enc, $epk, $apu, $apv) = @_;
+  my $len = _cek_len($enc) or croak "ecdh_key_unwrap: invalid enc";
   my $ephemeral = _ecdh_import_ephemeral($kek_private, $epk, 'ecdh_key_unwrap');
-  my $encryption_key_size = 256;
-  if ($enc =~ /^A(128|192|256)CBC-HS/) {
-    $encryption_key_size = $1*2;
-  }
-  if ($enc =~ /^A(128|192|256)GCM/) {
-    $encryption_key_size = $1;
-  }
   my $shared_secret = $kek_private->shared_secret($ephemeral);
-  my $pt_data = _concat_kdf('SHA256', $encryption_key_size/8, $shared_secret, $enc, $apu, $apv);
-  return $pt_data;
+  return _concat_kdf('SHA256', $len, $shared_secret, $enc, $apu, $apv);
 }
 
 sub ecdhaes_key_wrap {
   my ($kek_public, $pt_data, $alg, $apu, $apv) = @_;
+  my $len = defined($alg) && $ECDH_KW_LEN{$alg} or croak "ecdhaes_key_wrap: invalid alg";
   my $ephemeral = _ecdh_generate_ephemeral($kek_public, 'ecdhaes_key_wrap');
-  my $encryption_key_size = 256;
-  if ($alg =~ /^ECDH-ES\+A(128|192|256)KW$/) {
-    $encryption_key_size = $1;
-  }
   my $shared_secret = $ephemeral->shared_secret($kek_public);
-  my $kek = _concat_kdf('SHA256', $encryption_key_size/8, $shared_secret, $alg, $apu, $apv);
+  my $kek = _concat_kdf('SHA256', $len, $shared_secret, $alg, $apu, $apv);
   # RFC 7518 sec 4.6 wraps via "AES Key Wrap algorithm specified in RFC 3394"
   return (aes_key_wrap($kek, $pt_data, 'AES', 0), $ephemeral->export_key_jwk('public'));
 }
 
 sub ecdhaes_key_unwrap {
   my ($kek_private, $ct_data, $alg, $epk, $apu, $apv) = @_;
+  my $len = defined($alg) && $ECDH_KW_LEN{$alg} or croak "ecdhaes_key_unwrap: invalid alg";
   my $ephemeral = _ecdh_import_ephemeral($kek_private, $epk, 'ecdhaes_key_unwrap');
-  my $encryption_key_size = 256;
-  if ($alg =~ /^ECDH-ES\+A(128|192|256)KW$/) {
-    $encryption_key_size = $1;
-  }
   my $shared_secret = $kek_private->shared_secret($ephemeral);
-  my $kek = _concat_kdf('SHA256', $encryption_key_size/8, $shared_secret, $alg, $apu, $apv);
+  my $kek = _concat_kdf('SHA256', $len, $shared_secret, $alg, $apu, $apv);
   my $pt_data = aes_key_unwrap($kek, $ct_data, 'AES', 0);
   return $pt_data;
 }
@@ -414,6 +410,11 @@ The ECDH-ES functions accept L<Crypt::PK::ECC>, L<Crypt::PK::X25519> and
 L<Crypt::PK::X448> keys. B<Since: 0.040> Both direct agreement and
 agreement with AES key wrapping support X25519 and X448. Supply optional
 C<$apu> and C<$apv> values as unpadded base64url strings.
+
+B<Since: 0.040> The PBES2 and ECDH functions reject unsupported
+algorithm names before deriving a key. For direct ECDH-ES, C<$enc>
+must be C<A128GCM>, C<A192GCM>, C<A256GCM>, C<A128CBC-HS256>,
+C<A192CBC-HS384> or C<A256CBC-HS512>.
 
 =head1 EXPORT
 

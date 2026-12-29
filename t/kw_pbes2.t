@@ -27,4 +27,11 @@ use Crypt::Misc qw(decode_b64u);
   is(unpack("H*", $wrp), unpack("H*", $wcek), "pbes2_key_wrap");
 }
 
+for my $alg ('PBES2-HS256+A192KW', 'PBES2-HS384+A256KW', 'PBES2-HS512+A128KW', "PBES2-HS256+A128KW\n") {
+  eval { pbes2_key_wrap('password', 'k' x 16, $alg, 'salt1234', 10) };
+  like($@, qr/pbes2_key_wrap: invalid alg/, 'reject unsupported PBES2 wrap combination');
+  eval { pbes2_key_unwrap('password', '', $alg, 'salt1234', 10) };
+  like($@, qr/pbes2_key_unwrap: invalid alg/, 'reject unsupported PBES2 unwrap combination');
+}
+
 done_testing;

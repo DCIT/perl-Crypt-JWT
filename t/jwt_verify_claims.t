@@ -70,6 +70,25 @@ for ([HS256 => undef], [A128KW => 'A128GCM']) {
   ok(eval { decode_jwt(key=>$k, token=>$token, decode_payload=>0, verify_claims=>{}) }, "$alg: decode_payload=>0, no claims");
   my $string = encode_jwt(key=>$k, alg=>$alg, ($enc ? (enc=>$enc) : ()), payload=>'plain string');
   is(failure(token=>$string, verify_claims=>{nonce=>'x'}), 'JWT: cannot check verify_claims (payload not decoded JSON/HASH)', "$alg: string payload");
+
+  my $array = encode_jwt(key=>$k, alg=>$alg, ($enc ? (enc=>$enc) : ()), payload=>[]);
+  my @warnings;
+  local $SIG{__WARN__} = sub { push @warnings, @_ };
+  for my $arg (qw(verify_iss verify_sub verify_aud verify_jti)) {
+    my $error = "JWT: cannot check $arg (payload not decoded JSON/HASH)";
+    is(failure(token=>$token, decode_payload=>0, $arg=>'issuer'), $error, "$alg: $arg needs decoded claims");
+    is(failure(token=>$array, $arg=>qr/./), $error, "$alg: $arg regexp needs an object");
+    is(failure(token=>$string, $arg=>sub { 1 }), $error, "$alg: $arg callback needs an object");
+    for my $value ('', '0', 0) {
+      is(failure(token=>$string, $arg=>$value), $error, "$alg: $arg '$value' is an active check");
+    }
+    is(decode_jwt(key=>$k, token=>$string, $arg=>undef), 'plain string', "$alg: undef disables $arg");
+  }
+  is_deeply(\@warnings, [], "$alg: no numeric conversion of claim checks");
+  is(decode_jwt(key=>$k, token=>$string, verify_exp=>0, verify_nbf=>0, verify_iat=>0),
+     'plain string', "$alg: disabled timestamp checks allow a string");
+  is(decode_jwt(key=>$k, token=>$string, verify_iss=>'issuer', ignore_claims=>1),
+     'plain string', "$alg: ignore_claims still skips issuer validation");
 }
 
 done_testing;

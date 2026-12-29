@@ -40,8 +40,10 @@ my $uuid_re = qr/\A[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-
 
 for ([qw/PBES2-HS256+A128KW A128GCM/], ['HS512', '']) {
   ($alg, $enc) = @$_;
+  my %alg_args = (alg => $alg);
+  $alg_args{enc} = $enc if $enc;
 
-  $token = encode_jwt(key=>$k, payload=>$p, alg=>$alg, enc=>$enc, zip=>'deflate');
+  $token = encode_jwt(key=>$k, payload=>$p, %alg_args, zip=>'deflate');
   ok($token, "deflate: enc=>'$enc' alg=>'$alg'");
   $decoded = decode_jwt(key=>$k, token=>$token);
   is($decoded, $p, "decoded - deflate: enc=>'$enc' alg=>'$alg'");
@@ -79,12 +81,12 @@ for ([qw/PBES2-HS256+A128KW A128GCM/], ['HS512', '']) {
     like($decoded->{jti}, $uuid_re, "auto_jti (JWE): enc=>'$enc' alg=>'$alg'");
   }
 
-  $token = encode_jwt(key=>$k, payload=>$p, alg=>$alg, enc=>$enc, zip=>['deflate', 1]);
+  $token = encode_jwt(key=>$k, payload=>$p, %alg_args, zip=>['deflate', 1]);
   ok($token, "deflate+1: enc=>'$enc' alg=>'$alg'");
   $decoded = decode_jwt(key=>$k, token=>$token);
   is($decoded, $p, "decoded - deflate+1: enc=>'$enc' alg=>'$alg'");
 
-  $token = encode_jwt(key=>$k, payload=>$h, alg=>$alg, enc=>$enc);
+  $token = encode_jwt(key=>$k, payload=>$h, %alg_args);
   ok($token, "hash: enc=>'$enc' alg=>'$alg'");
   $decoded = decode_jwt(key=>$k, token=>$token, decode_payload=>0);
   like($decoded, qr/"text":"Hello"/, "decoded - hash/1: enc=>'$enc' alg=>'$alg'");
@@ -93,7 +95,7 @@ for ([qw/PBES2-HS256+A128KW A128GCM/], ['HS512', '']) {
   $decoded = decode_jwt(key=>$k, token=>$token);
   is($decoded->{text}, "Hello", "decoded - hash/3: enc=>'$enc' alg=>'$alg'");
 
-  $token = encode_jwt(key=>$k, payload=>$l, alg=>$alg, enc=>$enc);
+  $token = encode_jwt(key=>$k, payload=>$l, %alg_args);
   ok($token, "array: enc=>'$enc' alg=>'$alg'");
   $decoded = decode_jwt(key=>$k, token=>$token, decode_payload=>0);
   like($decoded, qr/\[11,22,33,44,55\]/, "decoded - array/1: enc=>'$enc' alg=>'$alg'");
@@ -109,14 +111,14 @@ for ([qw/PBES2-HS256+A128KW A128GCM/], ['HS512', '']) {
     ]
   };
   my $keylist_json = encode_json($keylist);
-  $token = encode_jwt(key=>$keylist->{keys}->[1], extra_headers=>{kid=>"key2"}, payload=>$p, alg=>$alg, enc=>$enc);
+  $token = encode_jwt(key=>$keylist->{keys}->[1], extra_headers=>{kid=>"key2"}, payload=>$p, %alg_args);
   ok($token, "kid_keys: enc=>'$enc' alg=>'$alg'");
   $decoded = decode_jwt(kid_keys=>$keylist, token=>$token);
   is($decoded, $p, "decoded - kid_keys/1: enc=>'$enc' alg=>'$alg'");
   $decoded = decode_jwt(kid_keys=>$keylist_json, token=>$token);
   is($decoded, $p, "decoded - kid_keys/2: enc=>'$enc' alg=>'$alg'");
 
-  $token = encode_jwt(key=>$k, payload=>$p, alg=>$alg, enc=>$enc, extra_headers=>{extra1=>11, extra2=>22});
+  $token = encode_jwt(key=>$k, payload=>$p, %alg_args, extra_headers=>{extra1=>11, extra2=>22});
   ($decoded_h, $decoded) = decode_jwt(key=>$k, token=>$token, decode_header=>1);
   is($decoded, $p, "decoded - decode_header/1: enc=>'$enc' alg=>'$alg'");
   is($decoded_h->{extra1}, 11, "decoded - decode_header/2: enc=>'$enc' alg=>'$alg'");
@@ -368,6 +370,36 @@ for ([qw/PBES2-HS256+A128KW A128GCM/], ['HS512', '']) {
   is($decoded, undef, "aud_list: re FAIL");
   $decoded = eval { decode_jwt(key=>'Secretkey', token=>$token, verify_aud => sub { $_[0] eq 'A9' }) };
   is($decoded, undef, "aud_list: sub FAIL");
+}
+
+{
+  my $key = 'k' x 32;
+  my %signer = (alg => 'HS256', key => $key);
+  for my $format (qw(compact flattened general)) {
+    my %args = (serialization => $format, payload => 'test',
+                $format eq 'general' ? (signatures => [\%signer]) : %signer);
+    for my $opt ({enc => 'A256GCM'}, {enc => ''}, {aad => ''}, {shared_unprotected_headers => {}}) {
+      eval { encode_jwt(%args, %$opt) };
+      like($@, qr/require JWE/, "$format JWS rejects " . (keys %$opt)[0]);
+    }
+  }
+
+  for my $args (\%signer, {alg => 'dir', enc => 'A256GCM', key => $key}) {
+    my $name = $args->{alg};
+    for my $json ('0', 'false', 'null', '""', '"0"', 'true', '1', '"hello"') {
+      my $t = encode_jwt(%$args, payload => $json);
+      my $value = eval { decode_jwt(token => $t, key => $key, decode_payload => 1) };
+      is($@, '', "$name accepts JSON $json");
+      is(encode_json([$value]), "[$json]", "$name preserves JSON type and value for $json");
+      is(decode_jwt(token => $t, key => $key, decode_payload => 0), $json, "$name raw $json");
+      my $auto = decode_jwt(token => $t, key => $key);
+      is(encode_json([$auto]), $json eq 'null' ? '["null"]' : "[$json]", "$name auto $json");
+    }
+    my $t = encode_jwt(%$args, payload => 'not JSON');
+    eval { decode_jwt(token => $t, key => $key, decode_payload => 1) };
+    like($@, qr/payload not a valid JSON/, "$name explicit JSON parsing still rejects invalid input");
+    is(decode_jwt(token => $t, key => $key), 'not JSON', "$name auto falls back to bytes");
+  }
 }
 
 done_testing;

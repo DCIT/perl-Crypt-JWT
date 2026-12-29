@@ -7,7 +7,7 @@ Changes for Crypt-JWT distribution
         - fix: decode_jwt accepts empty AES-GCM ciphertext in compact and flattened JWE.
         - fix: decode_jwt accepts a single ASCII '0' as JWS payload or JWE ciphertext.
         - fix: encode_jwt omits empty aad in flattened JWE.
-        - fix: encode_jwt validates PBES2 p2c and emits it as a JSON integer.
+        - fix: encode_jwt validates PBES2 salt lengths and emits p2c as a JSON integer.
         - fix: kid_keys lookup accepts '0' and the empty string as key IDs.
         - fix: ECDH-ES supports X25519 in direct key agreement mode.
         - fix: decode_jwt accepts negative NumericDates and values in scientific notation for exp, nbf and iat.
@@ -34,7 +34,15 @@ Changes for Crypt-JWT distribution
         - fix: decode_jwt checks critical extension support per signature in General JWS (RFC 7515 section 5.2).
         - add General JSON JWE with multiple recipients (RFC 7516 section 7.2.1).
         - limit General JSON to $MAX_JOSE_ENTRIES signatures or recipients (default 64).
-        - apply $MAX_PBES2_ITER across all attempted recipients when decoding General JWE.
+        - apply $MAX_PBES2_ITER on encode and decode, including the total across attempted General JWE recipients.
+        - fix: decode_jwt requires a decoded JSON object for configured iss, sub, aud and jti checks.
+        - fix: encode_jwt rejects non-string kid values in JWS and JWE headers.
+        - fix: encode_jwt rejects enc, aad and shared_unprotected_headers for all JWS serializations.
+        - fix: decode_payload => 1 accepts valid JSON scalars, including false, zero, empty strings and null.
+        - add strict_key_policy for exact JWK algorithm and operation checks, ECDSA curves and AES wrapping key sizes.
+        - document the 4-byte HMAC minimum retained for backward compatibility (below RFC 7518 section 3.2).
+        - fix: General JSON decoding reports invalid options and propagates verify_typ callback exceptions.
+        - fix: Crypt::KeyWrap rejects unsupported PBES2 and ECDH algorithm combinations.
 
 0.039   2026-12-18
         - fix: RSA1_5 decryption no longer reveals padding errors (RFC 7516 section 11.5)
