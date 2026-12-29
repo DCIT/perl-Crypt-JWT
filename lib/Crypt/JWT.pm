@@ -38,6 +38,8 @@ our $MIN_RSA_BITS       = 2048;              # minimum RSA modulus size (bits) f
 
 my %HMAC_DIGEST = (HS256 => 'SHA256', HS384 => 'SHA384', HS512 => 'SHA512');
 my %HMAC_HEADER = map { $_ => encode_b64u(encode_json({alg => $_})) } keys %HMAC_DIGEST;
+my %HMAC_HEADER_ALG = reverse %HMAC_HEADER;
+my $HMAC_HEADER_LEN = length $HMAC_HEADER{HS256}; # same for HS384 and HS512
 my %JWS_ALG = map { $_ => 1 } (keys %HMAC_DIGEST, qw(
   RS256 RS384 RS512 PS256 PS384 PS512
   ES256 ES256K ES384 ES512 EdDSA Ed25519 Ed448
@@ -1483,7 +1485,17 @@ sub _decode_jws {
   }
   else {
     my $protected;
-    ($protected, $header) = _jws_headers($encoded, $unprotected, $unencoded);
+    if ($unprotected || $unencoded) {
+      ($protected, $header) = _jws_headers($encoded, $unprotected, $unencoded);
+    }
+    else {
+      # Only exact alg-only encodings can skip JSON parsing. Always give
+      # decode_header callers a fresh hash and verify the original bytes.
+      my $alg = length($encoded) == $HMAC_HEADER_LEN && $HMAC_HEADER_ALG{$encoded};
+      $protected = $header = $alg ? {alg => $alg} : _b64u_to_hash($encoded);
+      croak "JWS: invalid header part" unless $protected;
+      _check_jws_headers($protected, undef, 0) if exists $protected->{b64} || exists $protected->{crit};
+    }
     _check_jws_crit($protected) if exists $protected->{crit};
     $zip = $protected->{zip};
     unless ($args->{ignore_signature}) {
@@ -1491,7 +1503,8 @@ sub _decode_jws {
         $args->{kid_keys} = _index_kid_keys($args->{kid_keys});
       }
       croak "JWS: missing header 'alg'" unless $header->{alg};
-      _check_accepted('alg', $header->{alg}, $args->{accepted_alg});
+      my $accept = $args->{accepted_alg};
+      _check_accepted('alg', $header->{alg}, $accept) if defined $accept && (ref($accept) || $header->{alg} ne $accept);
       _verify_jws_entry($encoded, $signature, $protected, $header, $part, $args);
     }
   }

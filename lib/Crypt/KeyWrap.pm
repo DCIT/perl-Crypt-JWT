@@ -24,18 +24,6 @@ use Config;
 # JWK: https://tools.ietf.org/html/rfc7517
 # JWA: https://tools.ietf.org/html/rfc7518 - !!! this is important !!!
 
-sub _LSB {
-  my ($bytes, $data) = @_;
-  my $len = length $data;
-  return $len > $bytes ? substr($data, $len-$bytes, $bytes) : $data;
-}
-
-sub _MSB {
-  my ($bytes, $data) = @_;
-  my $len = length $data;
-  return $len > $bytes ? substr($data, 0, $bytes) : $data;
-}
-
 my $UV_SIZE = $Config{uvsize};
 
 sub _N2RAW {
@@ -46,6 +34,10 @@ sub _N2RAW {
   }
   return pack("N", $n & 0xFFFFFFFF) if $bytes == 4;
 }
+
+# RFC 3394 uses counters 1 through 6*n. Eight 64-bit semiblocks
+# cover the largest JOSE CEK (A256CBC-HS512). Only counters are shared.
+my @AES_KW_COUNTER = map { _N2RAW(8, $_) } 0 .. 48;
 
 sub _decode_ecdh_info {
   my ($name, $value) = @_;
@@ -60,8 +52,6 @@ sub aes_key_wrap {
   my ($kek, $pt_data, $cipher, $padding, $inverse) = @_;
   $cipher  = 'AES' unless defined $cipher;
   $padding = $cipher eq 'AES' ? 1 : 0 unless defined $padding;
-
-  my ($A, $B, $P, $R);
 
   croak "aes_key_wrap: no KEK"     unless defined $kek;
   croak "aes_key_wrap: no PT data" unless defined $pt_data;
@@ -93,36 +83,32 @@ sub aes_key_wrap {
   # Every round operates on one complete block with the same KEK.
   my $block_cipher = Crypt::Cipher->new($cipher, $kek);
   my $n = length($pt_data) / $blck;
-  $P->[$_] = substr($pt_data, $_*$blck, $blck) for (0..$n-1);
-
   if ($n == 1) {
-    return $inverse ? $block_cipher->decrypt($IV . $P->[0])
-                    : $block_cipher->encrypt($IV . $P->[0]);
+    return $inverse ? $block_cipher->decrypt($IV . $pt_data)
+                    : $block_cipher->encrypt($IV . $pt_data);
   }
 
-  $A = $IV;
-  $R->[$_] = $P->[$_] for (0..$n-1);
-
-  for my $j (0..5) {
-    for my $i (0..$n-1) {
-      $B = $inverse ? $block_cipher->decrypt($A . $R->[$i])
-                    : $block_cipher->encrypt($A . $R->[$i]);
-      $A = _MSB($blck, $B) ^ _N2RAW($blck, ($n*$j)+$i+1);
-      $R->[$i] = _LSB($blck, $B);
+  my $A = $IV;
+  my @R;
+  $R[$_] = substr($pt_data, $_ * $blck, $blck) for 0 .. $n-1;
+  my $cached = $blck == 8 && 6 * $n <= $#AES_KW_COUNTER;
+  my $t = 0;
+  for (1 .. 6) {
+    for my $part (@R) {
+      my $B = $inverse ? $block_cipher->decrypt($A . $part)
+                       : $block_cipher->encrypt($A . $part);
+      ++$t;
+      $A = substr($B, 0, $blck) ^ ($cached ? $AES_KW_COUNTER[$t] : _N2RAW($blck, $t));
+      $part = substr($B, $blck);
     }
   }
-
-  my $rv = $A;
-  $rv .= $R->[$_] for (0..$n-1);
-  return $rv;
+  return join('', $A, @R);
 }
 
 sub aes_key_unwrap {
   my ($kek, $ct_data, $cipher, $padding, $inverse) = @_;
   $cipher  = 'AES' unless defined $cipher;
   $padding = $cipher eq 'AES' ? 1 : 0 unless defined $padding;
-
-  my ($A, $B, $C, $P, $R);
 
   croak "aes_key_unwrap: no KEK"     unless defined $kek;
   croak "aes_key_unwrap: no CT data" unless defined $ct_data;
@@ -141,29 +127,29 @@ sub aes_key_unwrap {
 
   my $block_cipher = Crypt::Cipher->new($cipher, $kek);
   my $n = $ct_len / $blck - 1;
-  $C->[$_] = substr($ct_data, $_*$blck, $blck) for (0..$n); # n+1 semiblocks
-
-  if ($n==1) {
-    $B = $inverse ? $block_cipher->encrypt($C->[0] . $C->[1])
-                  : $block_cipher->decrypt($C->[0] . $C->[1]);
-    $A = _MSB($blck, $B);
-    $R->[0] = _LSB($blck, $B);
+  my ($A, @R);
+  if ($n == 1) {
+    my $B = $inverse ? $block_cipher->encrypt($ct_data) : $block_cipher->decrypt($ct_data);
+    $A = substr($B, 0, $blck);
+    $R[0] = substr($B, $blck);
   }
   else {
-    $A = $C->[0];
-    $R->[$_] = $C->[$_+1] for (0..$n-1);
-    for(my $j=5; $j>=0; $j--) {
-      for(my $i=$n-1; $i>=0; $i--) {
-        $B = $inverse ? $block_cipher->encrypt(($A ^ _N2RAW($blck, $n*$j+$i+1)) . $R->[$i])
-                      : $block_cipher->decrypt(($A ^ _N2RAW($blck, $n*$j+$i+1)) . $R->[$i]);
-        $A = _MSB($blck, $B);
-        $R->[$i] = _LSB($blck, $B);
+    $A = substr($ct_data, 0, $blck);
+    $R[$_-1] = substr($ct_data, $_ * $blck, $blck) for 1 .. $n;
+    my $t = 6 * $n;
+    my $cached = $blck == 8 && $t <= $#AES_KW_COUNTER;
+    for (1 .. 6) {
+      for (my $i = $n-1; $i >= 0; --$i) {
+        $A ^= ($cached ? $AES_KW_COUNTER[$t] : _N2RAW($blck, $t));
+        --$t;
+        my $B = $inverse ? $block_cipher->encrypt($A . $R[$i])
+                         : $block_cipher->decrypt($A . $R[$i]);
+        $A = substr($B, 0, $blck);
+        $R[$i] = substr($B, $blck);
       }
     }
   }
-
-  my $rv = '';
-  $rv .= $R->[$_] for (0..$n-1);
+  my $rv = join('', @R);
 
   # IV strictness: KW (padding=0) requires the standard all-A6 IV; KWP
   # (padding=1) requires the alternate A65959A6||len IV. Each mode rejects

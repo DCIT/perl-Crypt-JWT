@@ -382,6 +382,18 @@ for ([qw/PBES2-HS256+A128KW A128GCM/], ['HS512', '']) {
     my $expected = "$input." . encode_b64u(hmac("SHA$bits", $key, $input));
     my %args = (alg => $alg, key => $key, payload => $p);
     is(encode_jwt(%args), $expected, "$alg compact token with only alg");
+    my %verify = (token => $expected, key => $key, accepted_alg => $alg, decode_header => 1);
+    my ($first) = decode_jwt(%verify);
+    $first->{alg} = 'changed';
+    my ($second, $payload) = decode_jwt(%verify);
+    is_deeply($second, {alg => $alg}, "$alg returns a fresh header on each decode");
+    is($payload, $p, "$alg accepts the matching scalar algorithm");
+    eval { decode_jwt(%verify, accepted_alg => '') };
+    like($@, qr/alg '$alg' not accepted_alg/, "$alg checks an empty scalar algorithm");
+
+    my $spaced = encode_b64u(qq({"alg": "$alg"})) . '.' . encode_b64u($p);
+    my $signed = "$spaced." . encode_b64u(hmac("SHA$bits", $key, $spaced));
+    is(decode_jwt(token => $signed, key => $key, accepted_alg => $alg), $p, "$alg verifies the original header bytes");
     my $custom = encode_jwt(%args, extra_headers => {kid => '0'});
     my ($header) = decode_jwt(token => $custom, key => $key, decode_header => 1);
     is_deeply($header, {alg => $alg, kid => '0'}, "$alg preserves custom headers");

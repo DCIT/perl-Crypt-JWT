@@ -45,9 +45,9 @@ Changes for Crypt-JWT distribution
         - fix: Crypt::KeyWrap rejects unsupported PBES2 and ECDH algorithm combinations.
         - speed up JWS and JWE by reusing the JSON encoder, simplifying algorithm lookup and passing options by reference internally.
         - speed up JWKS indexing and skip missing key IDs without exceptions in General JSON.
-        - speed up key wrap and unwrap by reusing the keyed cipher across rounds and caching the Perl integer size.
+        - speed up key wrap and unwrap by reusing the keyed cipher, precomputing AES round counters and reducing block copies.
         - speed up compact and flattened JWS and JWE by processing single signatures and recipients directly.
-        - speed up HMAC signing and verification, compact token parsing and claim handling.
+        - speed up HMAC signing and verification, JWS header decoding, compact token parsing and claim handling.
 
 0.039   2026-12-18
         - fix: RSA1_5 decryption no longer reveals padding errors (RFC 7516 section 11.5)

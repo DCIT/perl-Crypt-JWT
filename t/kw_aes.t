@@ -689,6 +689,24 @@ my @tv = (
   is(unpack("H*", $unwrap), unpack("H*",$keydata));
 }
 
+# Eight semiblocks use the full counter table. Nine use the general path.
+# Expected ciphertexts generated with Python cryptography's keywrap module.
+{
+  my $kek = pack('C*', 0 .. 15);
+  for my $case (
+    [64, 0, 'f9e7cb15bf6d9c499cb3500933ce7711ec5ba1564e63c909066bdd60bcd79dd2d136d2935d6315766a81918b58bdbbc1ee0e8033148f394fddc6ebc71a12185c49402f3994a08e51'],
+    [72, 0, '83031e6239bf59bed8c05d3a8ba59ec485d4aff97fccd96d489ce37bb6f3f8dbd22f23a3b829b5ae457b5593d9a0f56a6e00b7e4e520788ed74dae3246aa8b8bb8111d415eb9f54fb68098adfe09e195'],
+    [63, 1, '36b5437e9bf0e9730235c1f13e01c016dd67652e5cd2147b7f6deb54e3ab6c939f2d6a46459199b6c429f4ff5c380794e73dc7276612da618be6346a127030c2d373f09010dca29c'],
+    [65, 1, 'f2a23ec07cc5f2467881d891dc273fb8e4c932b5fde83b52294e793896492d0bb1dd9e761965911fb89d39cf37cbf7a41f17f6b52f394a2ba273237b400e05da2ef5291bb1eed18b24538db3cec0a084'],
+  ) {
+    my ($len, $padding, $hex) = @$case;
+    my $data = pack('C*', 0 .. $len-1);
+    my $wrapped = pack('H*', $hex);
+    is(aes_key_wrap($kek, $data, 'AES', $padding), $wrapped, "wrap $len bytes");
+    is(aes_key_unwrap($kek, $wrapped, 'AES', $padding), $data, "unwrap $len bytes");
+  }
+}
+
 for (@tv) {
   my $kek     = pack("H*", $_->{K});
   my $keydata = pack("H*", $_->{P});
