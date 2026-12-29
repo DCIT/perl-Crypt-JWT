@@ -1,9 +1,14 @@
 Changes for Crypt-JWT distribution
 
+0.040   2026-NEXT
+        - fix #47 encode_jwt emits the ECDH-ES* epk header as a JSON object (RFC 7518 section 4.6.1.1).
+        - fix: encode_jwt omits encrypted_key for dir and ECDH-ES in flattened JWE (RFC 7516 section 7.2).
+        - fix: decode_jwt accepts flattened JWE when header, unprotected or both are missing.
+
 0.039   2026-12-18
         - fix: RSA1_5 decryption no longer reveals padding errors (RFC 7516 section 11.5)
         - fix: decode_jwt croaks on A*GCM tag mismatch (used to return undef)
-        - PR #45 new encode_jwt option auto_jti (sets the jti claim to a random UUIDv4)
+        - fix #45 new encode_jwt option auto_jti (sets the jti claim to a random UUIDv4)
         - fix #46 new JWS algs Ed25519 + Ed448 (RFC 9864), EdDSA still supported
         - fix #36 new decode_jwt option verify_claims (checks other claims e.g. nonce)
         - require CryptX >= 0.089
@@ -37,7 +42,7 @@ Changes for Crypt-JWT distribution
         - added verify_typ - verify 'typ' header parameter
 
 0.035   2023-10-03
-        - PR #37 Speed up decode_jwt
+        - fix #37 Speed up decode_jwt
 
 0.034   2021-11-28
         - fix #32 ensure payload is serialized consistently (canonical)
