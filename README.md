@@ -65,6 +65,13 @@ Returns the decoded payload (in scalar context) or the decoded header
 followed by the decoded payload (when `decode_header => 1`). Croaks
 on any verification, decryption, or claim-check failure.
 
+[RFC 7519 sections 4.1.4-4.1.6](https://www.rfc-editor.org/rfc/rfc7519.html#section-4.1.4)
+require JSON numbers for `exp`, `nbf` and `iat`. For backward compatibility,
+`decode_jwt` also accepts quoted non-negative decimal timestamps such as
+`"1700000000"` and `"1700000000.5"`. It treats JSON `null` as an absent
+claim, so validation succeeds for an optional timestamp and fails for a
+required one.
+
 Named arguments:
 
 - token
