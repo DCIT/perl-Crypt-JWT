@@ -9,6 +9,7 @@ my $AUTHOR_MODE = defined $ENV{AUTHOR_MODE} ? $ENV{AUTHOR_MODE} : '';
 plan skip_all => 'set AUTHOR_MODE=1 to run Project Wycheproof tests' unless $AUTHOR_MODE eq '1';
 plan skip_all => "Project Wycheproof checkout not found at $TV_DIR" unless -d $TV_DIR;
 
+require CryptX;
 require Crypt::JWT;     Crypt::JWT->import('decode_jwt');
 require Crypt::KeyWrap; Crypt::KeyWrap->import('aes_key_unwrap');
 require JSON;           JSON->import('decode_json');
@@ -55,21 +56,21 @@ my %TODO = (
 
   # ---- Weak-key / malformed-key detection that the library does NOT do:
   #   tcId  7  ROCA-vulnerable RSA modulus (belongs in Crypt::PK::RSA)
-  #   tcId  9  RSA public exponent = 1 (degenerate; check belongs in Crypt::PK::RSA)
-  #   tcId 10  HS256 key shorter than 32 bytes (lib accepts >= 6 bytes by default;
-  #            see SECURITY CONSIDERATIONS in POD)
-  #   tcId 11  HS384 key shorter than 48 bytes (same; lib accepts >= 6 bytes)
-  #   tcId 12  HS512 key shorter than 64 bytes (same; lib accepts >= 6 bytes)
+  #   tcId 10-12  HS256/384/512 keys below the RFC minimums. The library
+  #               retains a four-byte minimum for compatibility.
   #   tcId 22  Modified EC key value (curve-membership check belongs in Crypt::PK::ECC)
   # (tcId  8, 1024-bit RSA, now closed by $MIN_RSA_BITS = 2048.)
   # (tcId 19, 20, EC alg/crv mismatch, now closed by JWK self-consistency check.)
   (map { ("json_web_key_test:$_" => 'weak/malformed-key check beyond what Crypt::JWT enforces') }
-    7, 9, 10, 11, 12, 22),
+    7, 10, 11, 12, 22),
 
   # ---- ROCA vulnerability detection: same reasoning - belongs in
   # Crypt::PK::RSA.
   'json_web_crypto_test:46' => 'ROCA detection belongs in Crypt::PK::RSA',
 );
+
+$TODO{'json_web_key_test:9'} = 'CryptX before 0.092 accepts RSA public exponent 1'
+  unless eval { CryptX->VERSION('0.092') };
 
 sub _load {
   my ($filename) = @_;
