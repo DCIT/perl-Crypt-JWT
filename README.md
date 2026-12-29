@@ -330,7 +330,9 @@ Named arguments:
         );
 
     General JWS checks the structure and header consistency of all entries
-    before applying the policy. `none` never counts as a valid signature and
+    before applying the policy. A malformed `crit` list rejects the entire
+    message. A well-formed list containing an unsupported critical extension
+    disqualifies only that signature. `none` never counts as a valid signature and
     `ignore_signature` is unavailable. Payload decoding and claim checks run
     once after the signature policy succeeds.
 

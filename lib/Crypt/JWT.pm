@@ -1094,17 +1094,24 @@ sub _check_jws_headers {
   if (exists $protected->{b64}) {
     croak "JWS: 'b64' must be a JSON boolean" unless JSON::is_bool($protected->{b64});
   }
-  # RFC 7515 section 4.1.11: b64 is the only critical extension we understand.
+  # RFC 7515 section 4.1.11: validate the list even for signatures that
+  # the application does not require. Extension support is checked separately.
+  my %critical;
   if (exists $protected->{crit}) {
     my $crit = $protected->{crit};
-    croak "JWS: invalid or unsupported 'crit' header"
-      unless ref($crit) eq 'ARRAY' && @$crit == 1 && defined $crit->[0]
-          && $crit->[0] eq 'b64' && exists $protected->{b64};
+    croak "JWS: invalid 'crit' header" unless ref($crit) eq 'ARRAY' && @$crit;
+    for my $name (@$crit) {
+      croak "JWS: invalid 'crit' header"
+        unless _is_json_string($name) && length($name) && !exists $critical{$name}
+            && $name !~ /\A(?:alg|jku|jwk|kid|x5u|x5c|x5t|x5t#S256|typ|cty|crit)\z/
+            && (exists $protected->{$name} || exists $unprotected->{$name});
+      $critical{$name} = 1;
+    }
   }
   # RFC 7797 sections 6 and 7. Only opt-in standalone JWS can use b64=false.
   if ($unencoded) {
     croak "JWS: unencoded_payload requires b64=false" unless exists $protected->{b64} && !$protected->{b64};
-    croak "JWS: b64=false requires 'b64' in 'crit'" unless exists $protected->{crit};
+    croak "JWS: b64=false requires 'b64' in 'crit'" unless $critical{b64};
     for my $h ($protected, $unprotected) {
       croak "JWS: JWTs cannot use b64=false" if ref($h) eq 'HASH' && defined $h->{typ}
                                                && _normalize_typ($h->{typ}) eq 'application/jwt';
@@ -1113,6 +1120,13 @@ sub _check_jws_headers {
   elsif (exists $protected->{b64} && !$protected->{b64}) {
     croak "JWS: b64=false requires unencoded_payload";
   }
+}
+
+# RFC 7515 section 5.2, steps 5 and 9: check support per signature.
+sub _check_jws_crit {
+  my ($protected) = @_;
+  return unless exists $protected->{crit};
+  croak "JWS: unsupported 'crit' header" if grep { $_ ne 'b64' } @{$protected->{crit}};
 }
 
 # RFC 7797 section 5.3. The JSON string and the signed UTF-8 octets
@@ -1164,6 +1178,7 @@ sub _encode_jws {
       $protected->{crit} = ['b64'] unless exists $protected->{crit};
     }
     _check_jws_headers($protected, $header, $unencoded);
+    _check_jws_crit($protected);
     _check_disjoint_headers('JWS', $protected, $header);
     my $encoded = encode_b64u(encode_json($protected));
     my $key = defined $signer->{keypass} ? [$signer->{key}, $signer->{keypass}] : $signer->{key};
@@ -1241,6 +1256,7 @@ sub _decode_jws {
     my $unprotected = $entry->{header};
     _check_disjoint_headers('JWS', $protected, $unprotected);
     _check_jws_headers($protected, $unprotected, $unencoded);
+    _check_jws_crit($protected) unless $general;
     my $header = { %$unprotected, %$protected };
     if ($general) {
       croak "JWS: missing or invalid 'alg'" unless _is_json_string($header->{alg}) && length $header->{alg};
@@ -1265,6 +1281,7 @@ sub _decode_jws {
       my $kid = $header->{kid};
       next if $policy eq 'required' && (!defined($kid) || !exists $required{$kid});
       my $valid = eval {
+        _check_jws_crit($protected);
         croak "JWS: alg 'none' not allowed" if $header->{alg} eq 'none';
         _check_b64u('signature', $entry->{signature});
         _verify_jws_entry(@$candidate, $part, \%args);
@@ -1803,7 +1820,9 @@ Other signatures need not verify.
  );
 
 General JWS checks the structure and header consistency of all entries
-before applying the policy. C<none> never counts as a valid signature and
+before applying the policy. A malformed C<crit> list rejects the entire
+message. A well-formed list containing an unsupported critical extension
+disqualifies only that signature. C<none> never counts as a valid signature and
 C<ignore_signature> is unavailable. Payload decoding and claim checks run
 once after the signature policy succeeds.
 

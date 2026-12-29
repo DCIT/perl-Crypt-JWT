@@ -17,7 +17,7 @@ Changes for Crypt-JWT distribution
         - fix: decode_jwt accepts flattened JWS with an unprotected alg.
         - fix: decode_jwt rejects an unprotected JWE zip parameter (RFC 7516 section 4.1.3).
         - fix: scalar verify_typ compares strings case-insensitively and assumes application/ when no slash is present.
-        - fix: encode_jwt and decode_jwt reject unsupported critical JWS headers.
+        - fix: encode_jwt and decode_jwt reject JWS signatures with unsupported critical headers.
         - add unencoded_payload for standalone JWS with b64=false (RFC 7797). JWTs still require base64url.
         - add detached and detached_payload for compact and flattened JWS (RFC 7515 Appendix F).
         - add RSA-OAEP-384 and RSA-OAEP-512 support for JWE.
@@ -31,6 +31,7 @@ Changes for Crypt-JWT distribution
         - add X448 support for ECDH-ES and ECDH-ES+A*KW (RFC 8037 section 3.2).
         - fix: encode_jwt emits secp256k1 in epk and jwk headers (RFC 8812 section 3.1). decode_jwt still accepts P-256K.
         - add General JSON JWS with multiple signatures and verify_signatures policies (RFC 7515 section 7.2.1).
+        - fix: decode_jwt checks critical extension support per signature in General JWS (RFC 7515 section 5.2).
         - add General JSON JWE with multiple recipients (RFC 7516 section 7.2.1).
 
 0.039   2026-12-18

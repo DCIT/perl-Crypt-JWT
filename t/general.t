@@ -51,6 +51,55 @@ is_deeply([map { $_->{kid} } @$h], ['b'], 'required IDs use trusted kid_keys');
 ($h, $p) = decode_jwt(%verify, verify_signatures => [qw(b a)]);
 is_deeply([map { $_->{kid} } @$h], [qw(a b)], 'required IDs in either order');
 
+# jose 6.3.1 signed "test" with the two keys above. Only signer b needs
+# the private extension. Both signatures verify in jose with it enabled.
+for my $raw (0, 1) {
+  my $ordinary = $raw
+    ? { protected => encode_b64u('{"alg":"HS256","kid":"a","b64":false,"crit":["b64"]}'),
+        signature => '3KGVlNwvXCxII5E1jZfcFpR7hYQoivygSHq5RT7Q1xE' }
+    : { protected => encode_b64u('{"alg":"HS256","kid":"a"}'),
+        signature => 'B4pAUL_84VAQ-uuTSOinPgCv2SAMKyfutUbvaDSQcyw' };
+  my $extended = $raw
+    ? { protected => encode_b64u('{"alg":"HS256","kid":"b","crit":["b64","urn:example:counter"],"urn:example:counter":1,"b64":false}'),
+        signature => 'gBvhinh9y_MEU-CjUS-e9qK5gf3asSvaTU5U9hjPWdE' }
+    : { protected => encode_b64u('{"alg":"HS256","kid":"b","crit":["urn:example:counter"],"urn:example:counter":1}'),
+        signature => 'FgfHylT4QNuGk-JAmjTSDH6kDIAdnVAmZ9h-QIPcqUA' };
+  my $part = $raw ? 'test' : 'dGVzdA';
+  for my $entries ([$ordinary, $extended], [$extended, $ordinary]) {
+    my $j = encode_json({ payload => $part, signatures => $entries });
+    my %args = (%verify, token => $j, unencoded_payload => $raw);
+    my $order = $entries->[0] == $ordinary ? 'a,b' : 'b,a';
+    my $label = "order=$order unencoded=$raw";
+    my ($header, $data) = eval { decode_jwt(%args, verify_signatures => 'any') };
+    is($data, 'test', "any accepts signer a despite unsupported crit on b ($label)") or diag $@;
+    is($header->{kid}, 'a', "any returns signer a ($label)");
+    my ($headers) = eval { decode_jwt(%args, verify_signatures => ['a']) };
+    is_deeply($headers, [$header], "requiring a succeeds ($label)") or diag $@;
+    rejects(sub { decode_jwt(%args, verify_signatures => 'all') }, qr/verification failed/, "all rejects unsupported crit ($label)");
+    for my $required (['b'], ['a', 'b']) {
+      rejects(sub { decode_jwt(%args, verify_signatures => $required) }, qr/required signatures/,
+              "unsupported crit cannot satisfy required IDs @$required ($label)");
+    }
+  }
+  my $only = encode_json({ payload => $part, signatures => [$extended] });
+  rejects(sub { decode_jwt(%verify, token => $only, unencoded_payload => $raw, verify_signatures => 'any') },
+          qr/no matching/, 'any needs a signature with supported extensions');
+  my $flat = encode_json({%$extended, payload => $part});
+  my $compact = "$extended->{protected}.$part.$extended->{signature}";
+  for my $single ($flat, $compact) {
+    for my $ignore (0, 1) {
+      rejects(sub { decode_jwt(token => $single, key => $b, unencoded_payload => $raw, ignore_signature => $ignore) },
+              qr/unsupported 'crit'/, "single signature rejects unsupported crit even with ignore_signature=$ignore");
+    }
+  }
+  if ($raw) {
+    my $bad = { protected => encode_b64u('{"alg":"HS256","b64":false,"crit":["other"],"other":1}'), signature => '' };
+    my $j = encode_json({ payload => $part, signatures => [$ordinary, $bad] });
+    rejects(sub { decode_jwt(%verify, token => $j, unencoded_payload => 1, verify_signatures => 'any') },
+            qr/b64=false requires 'b64'/, 'every unencoded signature must list b64 in crit');
+  }
+}
+
 for my $i (0, 1) {
   my $bad = decode_json($token);
   $bad->{signatures}[$i]{signature} = encode_b64u('x' x 32);
@@ -64,6 +113,14 @@ for my $i (0, 1) {
   }
 }
 my ($first, $second) = @{$obj->{signatures}};
+for my $crit (undef, 'other', [], [''], [undef], [1], [{}], ['missing'], ['other', 'other'], ['alg'], ['crit']) {
+  my $bad = { protected => encode_b64u(encode_json({alg => 'HS256', other => 1, crit => $crit})), signature => '' };
+  my $j = encode_json({%$obj, signatures => [$first, $bad]});
+  rejects(sub { decode_jwt(%verify, token => $j, verify_signatures => 'any') },
+          qr/'crit'/, 'malformed crit rejects the whole JWS ' . encode_json([$crit]));
+}
+rejects(sub { encode_jwt(%jws, signatures => [{alg => 'HS256', key => $a, extra_headers => {crit => ['other'], other => 1}}]) },
+        qr/'crit'/, 'General JWS encoding rejects unsupported critical extensions');
 for my $entries ([$first], [$first, $first]) {
   my $subset = encode_json({%$obj, signatures => $entries});
   my $data = decode_jwt(%verify, token => $subset, verify_signatures => 'all', decode_header => 0);
