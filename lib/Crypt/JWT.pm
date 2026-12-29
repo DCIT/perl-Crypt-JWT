@@ -594,20 +594,20 @@ sub _encrypt_jwe_cek {
   my ($key, $hdr) = @_;
   my $alg = $hdr->{alg};
   my $enc = $hdr->{enc};
+  my $cek_len = _enc_cek_len($enc);
 
   if ($alg eq 'dir') {
     return (_prepare_oct_key($key), '');
   }
+  elsif ($alg eq 'ECDH-ES') {
+    $key = _prepare_ecdh_key($key);
+    my ($cek, $epk) = ecdh_key_wrap($key, $enc, $hdr->{apu}, $hdr->{apv});
+    $hdr->{epk} = decode_json($epk); # RFC 7518 section 4.6.1.1: a JSON object, not a string
+    return ($cek, '');
+  }
 
-  my $cek;
+  my $cek = random_bytes($cek_len);
   my $ecek;
-  if ($enc =~ /^A(128|192|256)GCM/) {
-    $cek = random_bytes($1/8);
-  }
-  elsif ($enc =~ /^A(128|192|256)CBC/) {
-    $cek = random_bytes(2*$1/8);
-  }
-
   if ($alg =~ /^A(128|192|256)KW$/) {
     # RFC 7518 sec 4.4 wraps via "AES Key Wrap algorithm specified in RFC 3394"
     $ecek = aes_key_wrap(_prepare_oct_key($key), $cek, 'AES', 0);
@@ -644,20 +644,14 @@ sub _encrypt_jwe_cek {
     $hdr->{epk} = decode_json($epk); # RFC 7518 section 4.6.1.1: a JSON object, not a string
     return ($cek, $ecek);
   }
-  elsif ($alg eq 'ECDH-ES') {
-    $key = _prepare_ecdh_key($key);
-    ($cek, my $epk) = ecdh_key_wrap($key, $enc, $hdr->{apu}, $hdr->{apv});
-    $hdr->{epk} = decode_json($epk); # RFC 7518 section 4.6.1.1: a JSON object, not a string
-    return ($cek, '');
-  }
   croak "JWE: unknown alg '$alg'";
 }
 
 sub _enc_cek_len {
   my ($enc) = @_; # returns CEK length in bytes
   $enc = '' unless defined $enc;
-  return $1/8   if $enc =~ /^A(128|192|256)GCM$/;
-  return 2*$1/8 if $enc =~ /^A(128|192|256)CBC-HS(256|384|512)$/;
+  return $1/8   if $enc =~ /\AA(128|192|256)GCM\z/;
+  return 2*$1/8 if $enc =~ /\AA(128|192|256)CBC-HS(256|384|512)\z/ && $2 == 2*$1;
   croak "JWE: unsupported enc '$enc'";
 }
 

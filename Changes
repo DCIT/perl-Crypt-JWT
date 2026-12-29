@@ -21,6 +21,7 @@ Changes for Crypt-JWT distribution
         - add RSA-OAEP-384 and RSA-OAEP-512 support for JWE.
         - fix: encode_jwt and decode_jwt reject overlapping header names in flattened JWS and JWE.
         - key_from_jwk_header accepts Ed25519 public keys for Ed25519 and EdDSA signatures.
+        - fix: encode_jwt rejects unsupported JWE enc values before generating or wrapping the content encryption key.
 
 0.039   2026-12-18
         - fix: RSA1_5 decryption no longer reveals padding errors (RFC 7516 section 11.5)

@@ -162,6 +162,24 @@ for my $case (
   is($decoded, 'testik', "jose 6.3.1 flattened $alg") or diag $@;
 }
 
+# Unsupported enc must fail before key management, without warnings from wrapping an undefined CEK.
+for my $alg ('dir', sort keys %jwealg) {
+  my $key = $alg eq 'dir' ? '0123456789abcdef' : $jwealg{$alg};
+  $key = $key->[1] if ref $key;
+  local $SIG{__WARN__} = sub { die @_ };
+  eval { encode_jwt(key => $key, payload => 'test', alg => $alg, enc => 'XC20P') };
+  like($@, qr/^JWE: unsupported enc 'XC20P'/, "$alg rejects unsupported enc without warnings");
+}
+
+{
+  no warnings qw(once redefine);
+  local *Crypt::JWT::random_bytes = sub { die "unexpected CEK generation" };
+  for my $enc ('A128GCM-extra', 'A128CBC-HS512', "A128GCM\n") {
+    eval { encode_jwt(key => $jwealg{A128KW}, payload => 'test', alg => 'A128KW', enc => $enc) };
+    like($@, qr/^JWE: unsupported enc '\Q$enc\E'/, 'reject malformed enc before generating the CEK');
+  }
+}
+
 for my $alg (sort keys %jwealg) {
   for my $enc (@enclist) {
     my $k = ref $jwealg{$alg} ? $jwealg{$alg} : [ $jwealg{$alg}, $jwealg{$alg} ];
