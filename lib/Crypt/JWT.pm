@@ -255,6 +255,14 @@ sub _add_claims {
   $payload->{jti} = Crypt::Misc::random_v4uuid() if $args{auto_jti};
 }
 
+sub _normalize_ec_jwk {
+  my ($jwk) = @_;
+  # RFC 8812 section 3.1. CryptX may export secp256k1 as P-256K.
+  # Keep caller-owned keys and the original decoded header intact.
+  return $jwk unless ref($jwk) eq 'HASH' && ($jwk->{kty} || '') eq 'EC' && ($jwk->{crv} || '') eq 'P-256K';
+  return { %$jwk, crv => 'secp256k1' };
+}
+
 sub _jwk_from_header {
   my ($protected, $alg) = @_;
   my $jwk = $protected->{jwk};
@@ -613,7 +621,7 @@ sub _encrypt_jwe_cek {
   elsif ($alg eq 'ECDH-ES') {
     $key = _prepare_ecdh_key($key);
     my ($cek, $epk) = ecdh_key_wrap($key, $enc, $hdr->{apu}, $hdr->{apv});
-    $hdr->{epk} = decode_json($epk); # RFC 7518 section 4.6.1.1: a JSON object, not a string
+    $hdr->{epk} = _normalize_ec_jwk(decode_json($epk)); # RFC 7518 section 4.6.1.1
     return ($cek, '');
   }
 
@@ -652,7 +660,7 @@ sub _encrypt_jwe_cek {
   elsif ($alg =~ /^ECDH-ES\+A(128|192|256)KW$/) {
     $key = _prepare_ecdh_key($key);
     ($ecek, my $epk) = ecdhaes_key_wrap($key, $cek, $alg, $hdr->{apu}, $hdr->{apv});
-    $hdr->{epk} = decode_json($epk); # RFC 7518 section 4.6.1.1: a JSON object, not a string
+    $hdr->{epk} = _normalize_ec_jwk(decode_json($epk)); # RFC 7518 section 4.6.1.1
     return ($cek, $ecek);
   }
   croak "JWE: unknown alg '$alg'";
@@ -703,11 +711,11 @@ sub _decrypt_jwe_cek {
   }
   elsif ($alg =~ /^ECDH-ES\+A(128|192|256)KW$/) {
     $key = _prepare_ecdh_key($key);
-    return ecdhaes_key_unwrap($key, $ecek, $alg, $hdr->{epk}, $hdr->{apu}, $hdr->{apv});
+    return ecdhaes_key_unwrap($key, $ecek, $alg, _normalize_ec_jwk($hdr->{epk}), $hdr->{apu}, $hdr->{apv});
   }
   elsif ($alg eq 'ECDH-ES') {
     $key = _prepare_ecdh_key($key);
-    return ecdh_key_unwrap($key, $enc, $hdr->{epk}, $hdr->{apu}, $hdr->{apv});
+    return ecdh_key_unwrap($key, $enc, _normalize_ec_jwk($hdr->{epk}), $hdr->{apu}, $hdr->{apv});
   }
   croak "JWE: unknown alg '$alg'";
 }
@@ -883,6 +891,7 @@ sub _decode_jwe {
   # present) names the content-encryption algorithm (the JWE 'enc'), not
   # 'dir' itself. RFC 7518 sec 3.4.2 / common JWK convention.
   my $effective_alg = defined $header->{alg} && $header->{alg} eq 'dir' ? $header->{enc} : $header->{alg};
+  $key = _normalize_ec_jwk($key);
   _check_jwk_constraints($key, $effective_alg, 'JWE');
 
   my $cek = _decrypt_jwe_cek($ecek, $key, $header);
@@ -1093,6 +1102,7 @@ sub _decode_jws {
         $key = _jwk_from_header($protected, $alg);
       }
       croak "JWS: missing key" if !defined $key;
+      $key = _normalize_ec_jwk($key);
       _check_jwk_constraints($key, $alg, 'JWS');
 
       my $valid = _verify_jws($b64u_header, $part, $b64u_sig, $alg, $key);
@@ -1115,6 +1125,11 @@ sub encode_jwt {
 
   croak "JWT: missing 'alg'" unless $args{alg};
   croak "JWS: use 'detached' to encode a detached payload" if exists $args{detached_payload};
+  for my $name (qw(extra_headers unprotected_headers shared_unprotected_headers)) {
+    my $h = $args{$name};
+    next unless ref($h) eq 'HASH' && ref($h->{jwk}) eq 'HASH';
+    $args{$name} = { %$h, jwk => _normalize_ec_jwk($h->{jwk}) };
+  }
   my $ser = $args{serialization} || 'compact';
   my $header = $args{unprotected_headers};
   if ($args{alg} =~ /^(none|EdDSA|Ed25519|Ed448|(HS|RS|PS)(256|384|512)|ES(256|256K|384|512))$/) {
@@ -1942,6 +1957,11 @@ Supported JWS algorithms:
  EdDSA  ...  Ed25519 or Ed448 signature (deprecated by RFC 9864, still supported)
 
 B<Since: 0.039> C<Ed25519> and C<Ed448>; C<EdDSA> with Ed448 keys.
+
+B<Since: 0.040> C<encode_jwt> uses C<secp256k1> for the curve name in
+C<epk> and C<jwk> headers (L<RFC 8812 section 3.1|https://www.rfc-editor.org/rfc/rfc8812.html#section-3.1>).
+C<decode_jwt> also accepts the legacy name C<P-256K> and preserves the
+original spelling when C<decode_header> is enabled.
 
 =item enc
 

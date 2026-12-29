@@ -151,6 +151,45 @@ for my $alg (sort keys %jwsalg) {
   is($decoded, 'testik', "decoded: alg=>$alg");
 }
 
+# RFC 8812 section 3.1. Use the registered curve name on output, even
+# when the caller provides a JWK exported with the legacy CryptX name.
+{
+  my $pub = { %$Ecc256KPublic, alg => 'ES256K', kid => 'P-256K' };
+  my %sign = (alg => 'ES256K', key => $Ecc256KPrivate, payload => 'test');
+  for my $ser (qw(compact flattened)) {
+    my $token = encode_jwt(%sign, serialization => $ser, extra_headers => {jwk => $pub, kid => $pub->{kid}});
+    my ($header, $payload) = decode_jwt(token => $token, key => $Ecc256KPublic, decode_header => 1);
+    is_deeply($header->{jwk}, { %$pub, crv => 'secp256k1' }, "$ser ES256K emits a standard JWK");
+    is($payload, 'test', "$ser ES256K verifies with a legacy public key");
+    is(decode_jwt(token => $token, key_from_jwk_header => 1), 'test', "$ser ES256K accepts the embedded secp256k1 key");
+    is(decode_jwt(token => $token, kid_keys => {keys => [$pub]}), 'test', "$ser ES256K accepts legacy JWKS metadata");
+  }
+  my $flat = encode_jwt(%sign, serialization => 'flattened', unprotected_headers => {jwk => $pub});
+  my ($header) = decode_jwt(token => $flat, key => $pub, decode_header => 1);
+  is($header->{jwk}{crv}, 'secp256k1', 'unprotected JWK uses the registered curve name');
+  is($pub->{crv}, 'P-256K', 'normalization leaves the caller key unchanged');
+
+  eval { decode_jwt(token => $flat, key => { %$pub, alg => 'ES256' }) };
+  like($@, qr/alg\/crv mismatch/, 'P-256K is distinct from P-256');
+
+  my $encrypted = encode_jwt(alg => 'ECDH-ES+A256KW', enc => 'A256GCM', key => $Ecc256KPublic,
+                             payload => 'test', serialization => 'flattened', shared_unprotected_headers => {jwk => $pub});
+  my ($headers) = decode_jwt(token => $encrypted, key => $Ecc256KPrivate, decode_header => 1);
+  is($headers->{epk}{crv}, 'secp256k1', 'flattened JWE uses the registered curve in epk');
+  is($headers->{jwk}{crv}, 'secp256k1', 'shared unprotected JWK uses the registered curve name');
+
+  # Tokens created before normalization. The original protected bytes
+  # must still verify, and decode_header must show what the sender wrote.
+  my $jws = 'eyJhbGciOiJFUzI1NksiLCJqd2siOnsiY3J2IjoiUC0yNTZLIiwia3R5IjoiRUMiLCJ4IjoiQkk3M3Nac0xzemwtcmZaaG11aWdwUXFJV3ZRdUl6OXZ0ME5FNTR0TWJ2WSIsInkiOiJLN1g5UVpzWF9rcmxxR3Vxd19XWXI0Nl9OX00yclk1cHE3OUpmOTE2aGJjIiwiYWxnIjoiRVMyNTZLIn19.bGVnYWN5.xYVCI315jriKdR2oINdyf5fq7avzEtQyJe31RhRHgXYsGmRTNJyfuyVkObLlIN-gIbGdX7vCqSUjbyTrrMYo6A';
+  my ($h, $p) = decode_jwt(token => $jws, key_from_jwk_header => 1, decode_header => 1);
+  is($p, 'legacy', 'verify legacy ES256K with embedded P-256K key');
+  is($h->{jwk}{crv}, 'P-256K', 'preserve the signed curve name');
+  my $jwe = 'eyJlcGsiOnsiY3J2IjoiUC0yNTZLIiwieCI6Im5CU0ZRSVlQMldUOHFMc24yUmtWNGlVdGhmaWFBbkg5QjF6aEE3YUFEWFkiLCJrdHkiOiJFQyIsInkiOiJVUE41YVJGRkV3Q2xubFQxTmlReFN1VzRHb2hXWVA3ZV8xbXFvNDVFWjZzIn0sImVuYyI6IkExMjhHQ00iLCJhbGciOiJFQ0RILUVTIn0..AJBmDyX5hnwrp1ZP.RqFqZs8Z.tXIMiltymYwqvfjy4XL8iQ';
+  ($h, $p) = decode_jwt(token => $jwe, key => $Ecc256KPrivate, decode_header => 1);
+  is($p, 'legacy', 'decrypt legacy ECDH-ES with P-256K epk');
+  is($h->{epk}{crv}, 'P-256K', 'preserve the authenticated curve name');
+}
+
 # Flattened JWEs from JavaScript jose 6.3.1 check the OAEP and MGF1 hashes
 # independently of our own encryption code.
 for my $case (

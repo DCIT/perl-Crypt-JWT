@@ -15,10 +15,11 @@ use JSON qw(decode_json);
 
 my @algs = qw(ECDH-ES ECDH-ES+A128KW ECDH-ES+A192KW ECDH-ES+A256KW);
 my %keys = (
-  'P-256'  => Crypt::PK::ECC->new->generate_key('secp256r1'),
-  'P-521'  => Crypt::PK::ECC->new->generate_key('secp521r1'),
-  'X25519' => Crypt::PK::X25519->new->generate_key,
-  'X448'   => Crypt::PK::X448->new->generate_key,
+  'P-256'     => Crypt::PK::ECC->new->generate_key('secp256r1'),
+  'P-521'     => Crypt::PK::ECC->new->generate_key('secp521r1'),
+  'secp256k1' => Crypt::PK::ECC->new->generate_key('secp256k1'),
+  'X25519'    => Crypt::PK::X25519->new->generate_key,
+  'X448'      => Crypt::PK::X448->new->generate_key,
 );
 
 for my $crv (sort keys %keys) {

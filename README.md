@@ -644,6 +644,11 @@ Named arguments:
 
     **Since: 0.039** `Ed25519` and `Ed448`; `EdDSA` with Ed448 keys.
 
+    **Since: 0.040** `encode_jwt` uses `secp256k1` for the curve name in
+    `epk` and `jwk` headers ([RFC 8812 section 3.1](https://www.rfc-editor.org/rfc/rfc8812.html#section-3.1)).
+    `decode_jwt` also accepts the legacy name `P-256K` and preserves the
+    original spelling when `decode_header` is enabled.
+
 - enc
 
     The 'enc' header is mandatory for JWE tokens.
