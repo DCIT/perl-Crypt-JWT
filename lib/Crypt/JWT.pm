@@ -2349,7 +2349,7 @@ optional C<keypass> inside each entry. Even a single entry produces an array.
 B<Since: 0.040> An array reference of signing configurations for
 L<General JWS JSON serialization|https://www.rfc-editor.org/rfc/rfc7515.html#section-7.2.1>.
 Each signer can supply protected C<extra_headers> and C<unprotected_headers>.
-The payload, automatic claims, C<zip>, C<detached> and C<unencoded_payload>
+The payload, automatic claims, L</zip>, C<detached> and C<unencoded_payload>
 are shared. All signatures use the same effective C<b64> value.
 
  my $jws = encode_jwt(
@@ -2388,11 +2388,21 @@ allowed algorithms and use trusted keys.
 
 =item zip
 
-Compression method, currently 'deflate' is the only one supported. C<undef> (default) means no compression.
+Compression is disabled by default (C<undef>). The only supported method
+is C<'deflate'>, which sets C<zip> to C<DEF> in the protected header.
+For JWE, this follows
+L<RFC 7516 section 4.1.3|https://www.rfc-editor.org/rfc/rfc7516.html#section-4.1.3>.
 
- my $token = encode_jwt(payload=>$p, key=>$k, alg=>'HS256', zip=>'deflate');
- #or define compression level
- my $token = encode_jwt(payload=>$p, key=>$k, alg=>'HS256', zip=>['deflate', 9]);
+For JWS, C<zip =E<gt> 'deflate'> is a B<proprietary Crypt::JWT extension>.
+C<encode_jwt> compresses the payload before signing it. C<decode_jwt>
+automatically decompresses it after signature verification. Other JOSE
+libraries may reject the JWS or verify the signature and return the
+compressed bytes. Omit C<zip> for JWS unless all recipients support this
+extension.
+
+ my $jws = encode_jwt(payload => $p, key => $k, alg => 'HS256', zip => 'deflate');
+ # Specify a compression level (default 6)
+ my $jws9 = encode_jwt(payload => $p, key => $k, alg => 'HS256', zip => ['deflate', 9]);
 
 =item auto_iat
 
