@@ -19,6 +19,7 @@ Changes for Crypt-JWT distribution
         - fix: scalar verify_typ compares strings case-insensitively and assumes application/ when no slash is present.
         - fix: encode_jwt and decode_jwt reject unencoded JWS payloads (b64=false) and unsupported critical JWS headers.
         - add RSA-OAEP-384 and RSA-OAEP-512 support for JWE.
+        - fix: encode_jwt and decode_jwt reject overlapping header names in flattened JWS and JWE.
 
 0.039   2026-12-18
         - fix: RSA1_5 decryption no longer reveals padding errors (RFC 7516 section 11.5)

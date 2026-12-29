@@ -125,17 +125,17 @@ for my $jwk (@{$jwks->{keys}}) {
   }
 }
 
-my $protected = decode_json(encode_jwt(%flat, extra_headers => {kid => '0'}));
-$protected->{header} = {kid => ''};
-check_payload('unprotected kid cannot override protected kid', 'test',
-              token => encode_json($protected), kid_keys => $jwks);
+for my $kid ('0', 'unknown') {
+  my $token = decode_json(encode_jwt(%flat, extra_headers => {kid => $kid}));
+  $token->{header} = {kid => ''};
+  eval { decode_jwt(token => encode_json($token), kid_keys => $jwks) };
+  like($@, qr/JWE: duplicate header parameter 'kid'/, "reject duplicate kid '$kid' before key lookup");
+}
 
-my $unknown = decode_json(encode_jwt(%flat, extra_headers => {kid => 'unknown'}));
-$unknown->{header} = {kid => '0'};
 for my $case (
   ['missing kid', encode_jwt(%flat)],
   ['unknown shared kid', encode_jwt(%flat, shared_unprotected_headers => {kid => 'unknown'})],
-  ['unknown protected kid with known recipient kid', encode_json($unknown)],
+  ['unknown protected kid', encode_jwt(%flat, extra_headers => {kid => 'unknown'})],
 ) {
   eval { decode_jwt(token => $case->[1], kid_keys => $jwks) };
   like($@, qr/JWE: kid_keys lookup failed/, "flattened JWE rejects $case->[0]");
@@ -209,6 +209,9 @@ my $hs_keys = {keys => [{kty => 'oct', kid => '0', k => encode_b64u($hs)}]};
 my ($hdr, $data) = eval { decode_jwt(token => encode_json($split_jws), kid_keys => $hs_keys, decode_header => 1) };
 is($data, 'test', 'JWS with protected kid and unprotected alg') or diag $@;
 is_deeply($hdr, {kid => '0', alg => 'HS256'}, 'JWS returns both headers');
+my $duplicate = { %$split_jws, header => {alg => 'HS256', kid => '0'} };
+eval { decode_jwt(token => encode_json($duplicate), ignore_signature => 1) };
+like($@, qr/JWS: duplicate header parameter 'kid'/, 'ignore_signature still rejects overlapping JWS headers');
 
 # Without a protected header, the JWE authentication input is empty or
 # starts with a dot followed by the encoded external AAD.
@@ -226,6 +229,8 @@ my $split_jwe = {
   ciphertext => 'B9qayD9cOS5kqj_qfoBjSw', iv => 'OByPCnCPyZgoLCkSaFhEgg', tag => 'LMlAQe1oORE6VSvZ2OlCRQ',
 };
 check_payload('JWE with only header', 'test', token => encode_json($jwe), key => $key);
+eval { decode_jwt(token => encode_json({%$jwe, unprotected => {alg => 'dir'}}), key => $key) };
+like($@, qr/JWE: duplicate header parameter 'alg'/, 'reject overlapping JWE headers without protected');
 check_payload('JWE with only unprotected and AAD', 'test', token => encode_json($shared_jwe), key => $key);
 check_payload('JWE with split headers and AAD', 'test', token => encode_json($split_jwe), kid_keys => $jwks,
               accepted_alg => 'A128KW', accepted_enc => 'A128CBC-HS256');

@@ -24,6 +24,10 @@ The module implements all algorithms defined in [https://tools.ietf.org/html/rfc
 
 This module supports **Compact JWS/JWE** and **Flattened JWS/JWE JSON** serialization. General (multi-recipient) JSON serialization is not supported.
 
+For flattened JWS and JWE, each header parameter name may appear in only one
+of `protected`, `header` or (for JWE) `unprotected`. Both `encode_jwt`
+and `decode_jwt` reject duplicate names even when the values are identical.
+
 Crypt::JWT requires base64url-encoded JWS payloads, as specified for JWTs in
 [RFC 7797 section 7](https://www.rfc-editor.org/rfc/rfc7797.html#section-7).
 Both `encode_jwt` and `decode_jwt` reject `b64=false` and unsupported critical JWS headers.

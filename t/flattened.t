@@ -121,4 +121,37 @@ for my $name (qw(header unprotected)) {
     }
 }
 
+# RFC 7515 and RFC 7516 section 7.2.1 require disjoint header names,
+# regardless of the values or which layer supplied the parameter.
+my %jwe_args = (%args, alg => 'dir', key => $oct);
+for my $case (
+    [\%jws_args, 'header', alg => 'HS256'],
+    [{%jws_args, zip => 'deflate'}, 'header', zip => 'DEF'],
+    [{%jws_args, extra_headers => {custom => undef}}, 'header', custom => 0],
+    [\%jwe_args, 'header', alg => 'dir'],
+    [\%jwe_args, 'unprotected', enc => 'A256GCM'],
+    [{%jwe_args, unprotected_headers => {custom => ''}}, 'unprotected', custom => undef],
+    [{%jwe_args, alg => 'A128GCMKW'}, 'header', iv => 'generated'],
+    [{%jwe_args, alg => 'A128GCMKW'}, 'unprotected', tag => 'generated'],
+    [{%jwe_args, alg => 'PBES2-HS256+A128KW'}, 'header', p2c => 5000],
+    [{%jwe_args, alg => 'ECDH-ES', key => $key1}, 'unprotected', epk => {}],
+) {
+    my ($opts, $where, $name, $value) = @$case;
+    my $what = exists $opts->{enc} ? 'JWE' : 'JWS';
+    my $arg = $where eq 'header' ? 'unprotected_headers' : 'shared_unprotected_headers';
+    my $error = qr/$what: duplicate header parameter '$name'/;
+    eval { encode_jwt(%$opts, $arg => {$name => $value}) };
+    like($@, $error, "$what rejects duplicate $name in $where on encode");
+
+    my $token = decode_json(encode_jwt(%$opts));
+    $token->{$where} = {$name => $value};
+    eval { decode_jwt(token => encode_json($token), key => $opts->{key}) };
+    like($@, $error, "$what rejects duplicate $name in $where on decode");
+}
+
+my $distinct = encode_jwt(%jwe_args, extra_headers => {kid => '1'},
+                          unprotected_headers => {Kid => '2'}, shared_unprotected_headers => {KID => '3'});
+my ($merged) = decode_jwt(token => $distinct, key => $oct, decode_header => 1);
+is_deeply([@$merged{qw(kid Kid KID)}], [qw(1 2 3)], 'header names are case-sensitive');
+
 done_testing;
