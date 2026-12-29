@@ -6,7 +6,7 @@ use Crypt::JWT qw(encode_jwt decode_jwt);
 use Crypt::PK::RSA;
 use Crypt::PRNG qw(random_bytes);
 use Crypt::Misc qw(encode_b64u decode_b64u);
-use JSON qw(decode_json);
+use JSON qw(decode_json encode_json);
 
 # RFC 7516 section 11.5: all rejected RSA1_5 tokens have to fail the same way
 
@@ -122,6 +122,42 @@ for my $enc (qw/A128GCM A192GCM A256GCM A128CBC-HS256 A192CBC-HS384 A256CBC-HS51
   like(failure(key=>$pub, token=>$token), qr/no private key/, "RSA1_5: decoding with a public key");
   (my $hdr = decode_b64u((split /\./, $token, -1)[0])) =~ s/"A128GCM"/"A128XXX"/ or die;
   like(failure(key=>$priv, token=>replace_part($token, 0, $hdr)), qr/unsupported enc 'A128XXX'/, "RSA1_5: unsupported enc");
+}
+
+# All key management modes must reject unsupported enc values before unwrapping.
+for my $alg (qw(dir A128KW RSA-OAEP)) {
+  my ($ekey, $dkey) = $alg eq 'RSA-OAEP' ? ($pub, $priv) : ('k' x 16) x 2;
+  my $token = encode_jwt(key => $ekey, alg => $alg, enc => 'A128GCM', payload => 'test');
+  for my $enc ('A128CBC-HS512', 'A256CBC-HS256', "A128GCM\n") {
+    my $bad = replace_part($token, 0, encode_json({alg => $alg, enc => $enc}));
+    like(failure(key => $dkey, token => $bad), qr/^JWE: unsupported enc '\Q$enc\E'/,
+         "$alg rejects malformed enc " . encode_json([$enc]));
+  }
+}
+
+# RFC 7518 section 4.8.1. Check both PBES2 parameters before deriving a key.
+{
+  my $key = 'test password';
+  local $Crypt::JWT::MAX_PBES2_ITER = 4096;
+  my $token = encode_jwt(alg => 'PBES2-HS256+A128KW', enc => 'A128GCM', key => $key,
+                         payload => 'test', extra_headers => {p2s => 8, p2c => 4096});
+  is(decode_jwt(token => $token, key => $key), 'test', 'PBES2 accepts 8-byte salt and maximum count');
+  my $header = decode_json(decode_b64u((split /\./, $token)[0]));
+  for my $case (
+    [p2c => undef, 0, -1, 1.5, '1.5', '1e3', JSON::true, [], 4097],
+    [p2s => undef, '', encode_b64u('1234567'), 'MTIzNDU2Nzg!', 'MTIzNDU2Nzg=', 12345678900, [], JSON::true],
+  ) {
+    my ($name, @invalid) = @$case;
+    my %bad = %$header;
+    delete $bad{$name};
+    like(failure(key => $key, token => replace_part($token, 0, encode_json(\%bad))),
+         qr/^JWE: invalid $name/, "PBES2 rejects missing $name");
+    for my $value (@invalid) {
+      $bad{$name} = $value;
+      my $t = replace_part($token, 0, encode_json(\%bad));
+      like(failure(key => $key, token => $t), qr/^JWE: invalid $name/, "PBES2 rejects $name " . encode_json([$value]));
+    }
+  }
 }
 
 # tag mismatch croaks (A*GCM used to return undef)

@@ -31,7 +31,10 @@ and `decode_jwt` reject duplicate names even when the values are identical.
 Crypt::JWT requires base64url-encoded JWS payloads, as specified for JWTs in
 [RFC 7797 section 7](https://www.rfc-editor.org/rfc/rfc7797.html#section-7).
 Both `encode_jwt` and `decode_jwt` reject `b64=false` and unsupported critical JWS headers.
-The only supported `crit` value is `["b64"]` with `b64=true`. Both header parameters must be protected.
+For JWS, the only supported `crit` value is `["b64"]` with `b64=true`. Both header parameters must be protected.
+
+For JWE, both functions reject `crit` because Crypt::JWT supports no critical
+JWE extensions. The `zip` parameter must be in the protected header.
 
 # EXPORT
 
@@ -677,6 +680,8 @@ Named arguments:
 
     `p2c` must be a positive integer and defaults to 5000. `encode_jwt` writes it
     as a JSON number even when supplied as a numeric string.
+    `decode_jwt` also accepts legacy counts written as decimal digit strings.
+    The `p2s` header must be a base64url string that decodes to at least eight bytes.
 
     You can also use this to specify a `kid` value (see ["kid\_keys"](#kid_keys)):
 

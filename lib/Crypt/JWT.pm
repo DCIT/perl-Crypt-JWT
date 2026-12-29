@@ -358,6 +358,13 @@ sub _normalize_typ {
   return index($typ, '/') < 0 ? "application/$typ" : $typ;
 }
 
+# Distinguish JSON numbers from numeric strings before stringifying them.
+sub _is_json_string {
+  my ($value) = @_;
+  return defined $value && !ref $value
+      && (!looks_like_number($value) || encode_json([$value]) =~ /\A\["/);
+}
+
 sub _verify_header {
   my ($header, %args) = @_;
 
@@ -376,11 +383,8 @@ sub _verify_header {
     }
     elsif (!ref $check) {
       my $value = $header->{typ};
-      # Distinguish JSON numbers from numeric strings before lc stringifies them.
       croak "JWT: typ header scalar check failed"
-        if !defined $value || ref $value
-        || (looks_like_number($value) && encode_json([$value]) !~ /\A\["/)
-        || _normalize_typ($value) ne _normalize_typ($check);
+        unless _is_json_string($value) && _normalize_typ($value) eq _normalize_typ($check);
     }
     else {
       croak "JWT: verify_typ must be Regexp, Scalar or CODE";
@@ -659,6 +663,7 @@ sub _decrypt_jwe_cek {
   my ($ecek, $key, $hdr) = @_;
   my $alg = $hdr->{alg};
   my $enc = $hdr->{enc};
+  my $cek_len = _enc_cek_len($enc);
 
   if ($alg eq 'dir') {
     return _prepare_oct_key($key);
@@ -670,15 +675,20 @@ sub _decrypt_jwe_cek {
     return gcm_key_unwrap(_prepare_oct_key($key), $ecek, decode_b64u($hdr->{tag}), decode_b64u($hdr->{iv}));
   }
   elsif ($alg =~ /^PBES2-HS(512|384|256)\+A(128|192|256)KW$/) {
-    my $p2c = $hdr->{p2c};
-    croak "JWE: invalid p2c" unless looks_like_number($p2c) && $p2c >= 1 && $p2c <= $MAX_PBES2_ITER;
-    return pbes2_key_unwrap(_prepare_oct_key($key), $ecek, $alg, decode_b64u($hdr->{p2s}), $p2c);
+    # RFC 7518 section 4.8.1. Older Crypt::JWT versions also emitted quoted integer counts.
+    my ($p2c, $p2s) = @$hdr{qw(p2c p2s)};
+    croak "JWE: invalid p2c" unless defined $p2c && !ref($p2c) && $p2c =~ /\A[0-9]+\z/
+                                && $p2c >= 1 && $p2c <= $MAX_PBES2_ITER
+                                && $p2c <= 0x7fffffff && $p2c == int($p2c);
+    croak "JWE: invalid p2s" unless _is_json_string($p2s) && $p2s =~ /\A[A-Za-z0-9_-]+\z/;
+    my $salt = decode_b64u($p2s);
+    croak "JWE: invalid p2s" unless defined $salt && length($salt) >= 8 && encode_b64u($salt) eq $p2s;
+    return pbes2_key_unwrap(_prepare_oct_key($key), $ecek, $alg, $salt, $p2c);
   }
   elsif ($alg =~ /\A$RSA_JWE_ALG\z/) {
     $key = _prepare_rsa_key($key);
     return rsa_key_unwrap($key, $ecek, $alg) if $alg ne 'RSA1_5';
     # RFC 7516 sec 11.5: on any RSA1_5 failure go on with a random CEK (no padding oracle)
-    my $cek_len = _enc_cek_len($enc);
     croak "rsa_key_unwrap: no private key" unless $key->is_private;
     my $random_cek = random_bytes($cek_len);
     my $cek = eval { local $SIG{__DIE__}; rsa_key_unwrap($key, $ecek, $alg) };
@@ -768,6 +778,19 @@ sub _decrypt_jwe_payload {
   croak "JWE: unsupported enc '$enc'";
 }
 
+sub _check_jwe_headers {
+  my ($protected, @unprotected) = @_;
+  # RFC 7516 sections 4.1.3 and 4.1.13 require integrity protection.
+  for my $header (@unprotected) {
+    next unless ref($header) eq 'HASH';
+    for my $name (qw(zip crit)) {
+      croak "JWE: '$name' must be protected" if exists $header->{$name};
+    }
+  }
+  # No critical JWE extensions are supported.
+  croak "JWE: invalid or unsupported 'crit' header" if exists $protected->{crit};
+}
+
 sub _encode_jwe {
   my %args = @_;
   my $payload = $args{payload};
@@ -776,6 +799,7 @@ sub _encode_jwe {
   my $header  = $args{extra_headers} ? \%{$args{extra_headers}} : {};
   croak "JWE: missing 'enc'" if !defined $enc;
   croak "JWE: missing 'payload'" if !defined $payload;
+  _check_jwe_headers($header, $args{unprotected_headers}, $args{shared_unprotected_headers});
   # add claims to payload
   _add_claims($payload, %args) if ref $payload eq 'HASH';
   # serialize payload
@@ -825,8 +849,7 @@ sub _decode_jwe {
 
   _check_disjoint_headers('JWE', $header, $unprotected, $shared_unprotected)
     if %$unprotected || %$shared_unprotected;
-  # RFC 7516 section 4.1.3 requires integrity protection for compression.
-  croak "JWE: 'zip' must be protected" if exists $unprotected->{zip} || exists $shared_unprotected->{zip};
+  _check_jwe_headers($header, $unprotected, $shared_unprotected);
 
   # Use the same JOSE Header for key lookup, algorithm checks and decryption.
   $header = { %$shared_unprotected, %$unprotected, %$header };
@@ -1178,7 +1201,10 @@ and C<decode_jwt> reject duplicate names even when the values are identical.
 Crypt::JWT requires base64url-encoded JWS payloads, as specified for JWTs in
 L<RFC 7797 section 7|https://www.rfc-editor.org/rfc/rfc7797.html#section-7>.
 Both C<encode_jwt> and C<decode_jwt> reject C<b64=false> and unsupported critical JWS headers.
-The only supported C<crit> value is C<["b64"]> with C<b64=true>. Both header parameters must be protected.
+For JWS, the only supported C<crit> value is C<["b64"]> with C<b64=true>. Both header parameters must be protected.
+
+For JWE, both functions reject C<crit> because Crypt::JWT supports no critical
+JWE extensions. The C<zip> parameter must be in the protected header.
 
 =head1 EXPORT
 
@@ -1875,6 +1901,8 @@ iteration count (p2c) via C<extra_headers> like this:
 
 C<p2c> must be a positive integer and defaults to 5000. C<encode_jwt> writes it
 as a JSON number even when supplied as a numeric string.
+C<decode_jwt> also accepts legacy counts written as decimal digit strings.
+The C<p2s> header must be a base64url string that decodes to at least eight bytes.
 
 You can also use this to specify a C<kid> value (see L</kid_keys>):
 

@@ -285,4 +285,36 @@ for my $case (
 eval { decode_jwt(token => encode_json({%$jwe, unprotected => {zip => 'DEF'}}), key => $key) };
 like($@, qr/JWE: 'zip' must be protected/, 'JWE rejects unprotected compression');
 
+# Authenticated JWE produced before the critical header check was added.
+my $critical = 'eyJjcml0IjpbImV4YW1wbGUiXSwiYWxnIjoiZGlyIiwiZXhhbXBsZSI6MSwiZW5jIjoiQTEyOEdDTSJ9..nNlS3yeotIg5thtI.ZV0i0w.rLuvay01hucHr79pErgydw';
+my %parts;
+@parts{qw(protected iv ciphertext tag)} = (split /\./, $critical)[0, 2, 3, 4];
+for my $ser (qw(compact flattened)) {
+  my $token = $ser eq 'compact' ? $critical : encode_json(\%parts);
+  eval { decode_jwt(token => $token, key => $key) };
+  like($@, qr/JWE: .*'crit'/, "$ser rejects unsupported critical JWE extension");
+  for my $crit (['example'], ['b64'], [], 'example', undef) {
+    eval { encode_jwt(%dir, serialization => $ser, payload => 'test',
+                      extra_headers => {crit => $crit, example => 1}) };
+    like($@, qr/JWE: .*'crit'/, "$ser rejects JWE crit on encode " . encode_json([$crit]));
+  }
+  my $ok = encode_jwt(%dir, serialization => $ser, payload => 'test', zip => 'deflate',
+                      extra_headers => {example => 1});
+  check_payload("$ser protected zip and noncritical extension", 'test', token => $ok, key => $key);
+}
+
+for my $where (qw(header unprotected)) {
+  my $arg = $where eq 'header' ? 'unprotected_headers' : 'shared_unprotected_headers';
+  for my $case ([zip => 'DEF'], [crit => ['example']]) {
+    my ($name, $value) = @$case;
+    my $bad = {$name => $value};
+    eval { encode_jwt(%flat, $arg => $bad) };
+    like($@, qr/JWE: '$name' must be protected/, "reject $name in JWE $where on encode");
+    my $token = decode_json(encode_jwt(%flat));
+    $token->{$where} = $bad;
+    eval { decode_jwt(token => encode_json($token), key => $key) };
+    like($@, qr/JWE: '$name' must be protected/, "reject $name in JWE $where on decode");
+  }
+}
+
 done_testing;
