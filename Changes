@@ -16,6 +16,7 @@ Changes for Crypt-JWT distribution
         - fix: decode_jwt accepts flattened JWS and JWE without a protected header.
         - fix: decode_jwt accepts flattened JWS with an unprotected alg.
         - fix: decode_jwt rejects an unprotected JWE zip parameter (RFC 7516 section 4.1.3).
+        - fix: scalar verify_typ compares strings case-insensitively and assumes application/ when no slash is present.
 
 0.039   2026-12-18
         - fix: RSA1_5 decryption no longer reveals padding errors (RFC 7516 section 11.5)

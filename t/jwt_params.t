@@ -322,6 +322,39 @@ for ([qw/PBES2-HS256+A128KW A128GCM/], ['HS512', '']) {
 }
 
 {
+  my $key = '0123456789abcdef';
+  for my $opts ({alg => 'HS256'}, {alg => 'dir', enc => 'A128GCM', serialization => 'flattened'}) {
+    for my $case (
+      ['jwt', 'JWT'], ['Application/JwT', 'JWT'], ['at+jwt', 'application/AT+JWT'],
+      ['Text/Example', 'text/example'], ['0', 'application/0'],
+    ) {
+      my ($typ, $expected) = @$case;
+      my $token = encode_jwt(%$opts, key => $key, payload => $p, extra_headers => {typ => $typ});
+      my ($header, $payload) = eval { decode_jwt(key => $key, token => $token, verify_typ => $expected, decode_header => 1) };
+      is($payload, $p, "$opts->{alg} typ '$typ' matches '$expected'") or diag $@;
+      is($header->{typ}, $typ, 'decode_header preserves the original typ');
+    }
+  }
+
+  my %args = (alg => 'HS256', key => $key, payload => $p);
+  for my $case (
+    ['text/JWT', 'JWT'], ['at+jwt', 'JWT'], ['application/text/jwt', 'text/jwt'],
+    ['JWT ', 'JWT'], [0, '0'], [JSON::true, '1'], [undef, 'JWT'],
+  ) {
+    my ($typ, $expected) = @$case;
+    my $token = encode_jwt(%args, extra_headers => {typ => $typ});
+    eval { decode_jwt(key => $key, token => $token, verify_typ => $expected) };
+    like($@, qr/typ header scalar check failed/, 'reject mismatched typ ' . encode_json({typ => $typ}));
+  }
+
+  my $token = encode_jwt(%args, extra_headers => {typ => 'Application/JwT'});
+  eval { decode_jwt(key => $key, token => $token, verify_typ => qr{\Aapplication/jwt\z}) };
+  like($@, qr/typ header re check failed/, 'verify_typ regexp sees original typ');
+  my $payload = decode_jwt(key => $key, token => $token, verify_typ => sub { $_[0] eq 'Application/JwT' });
+  is($payload, $p, 'verify_typ callback sees original typ');
+}
+
+{
   $token = encode_jwt(key=>'Secretkey', payload=>{ aud => ['A1','A2'], x => 1, y => 2 }, alg=>'HS512'),
   $decoded = eval { decode_jwt(key=>'Secretkey', token=>$token, verify_aud => 'A1') };
   is($decoded->{x}, 1, "aud_list: scalar");

@@ -319,6 +319,12 @@ sub _check_accepted {
   else                   { croak "JWT: accepted_$what must be Regexp, ARRAY ref, or Scalar (got $r)" }
 }
 
+sub _normalize_typ {
+  my $typ = lc shift;
+  # RFC 7515 section 4.1.9: a value without a slash implies application/.
+  return index($typ, '/') < 0 ? "application/$typ" : $typ;
+}
+
 sub _verify_header {
   my ($header, %args) = @_;
 
@@ -337,7 +343,11 @@ sub _verify_header {
     }
     elsif (!ref $check) {
       my $value = $header->{typ};
-      croak "JWT: typ header scalar check failed" unless defined $value && $value eq $check;
+      # Distinguish JSON numbers from numeric strings before lc stringifies them.
+      croak "JWT: typ header scalar check failed"
+        if !defined $value || ref $value
+        || (looks_like_number($value) && encode_json([$value]) !~ /\A\["/)
+        || _normalize_typ($value) ne _normalize_typ($check);
     }
     else {
       croak "JWT: verify_typ must be Regexp, Scalar or CODE";
@@ -1611,11 +1621,14 @@ C<0> (default) - check claims
 
 B<Since: 0.036>
 
-C<CODE ref> - subroutine (with 'typ' header parameter value passed as argument) should return C<true> otherwise verification fails
+C<CODE ref> - the subroutine receives the original C<typ> value and must return a true value.
 
-C<Regexp ref> - 'typ' header parameter value has to match given regexp otherwise verification fails
+C<Regexp ref> - the original C<typ> value must match the regular expression.
 
-C<Scalar> - 'typ' header parameter value has to be equal to given string
+C<Scalar> - C<typ> must be a JSON string. Since 0.040, C<decode_jwt> lowercases
+both strings for comparison and adds C<application/> to each value that has
+no slash. For example, C<verify_typ =E<gt> 'JWT'> accepts C<jwt> and
+C<application/JWT>. Use C<verify_typ =E<gt> qr/\AJWT\z/> for an exact match.
 
 C<undef> (default) - do not verify 'typ' header parameter
 

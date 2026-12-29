@@ -476,11 +476,14 @@ Named arguments:
 
     **Since: 0.036**
 
-    `CODE ref` - subroutine (with 'typ' header parameter value passed as argument) should return `true` otherwise verification fails
+    `CODE ref` - the subroutine receives the original `typ` value and must return a true value.
 
-    `Regexp ref` - 'typ' header parameter value has to match given regexp otherwise verification fails
+    `Regexp ref` - the original `typ` value must match the regular expression.
 
-    `Scalar` - 'typ' header parameter value has to be equal to given string
+    `Scalar` - `typ` must be a JSON string. Since 0.040, `decode_jwt` lowercases
+    both strings for comparison and adds `application/` to each value that has
+    no slash. For example, `verify_typ => 'JWT'` accepts `jwt` and
+    `application/JWT`. Use `verify_typ => qr/\AJWT\z/` for an exact match.
 
     `undef` (default) - do not verify 'typ' header parameter
 
