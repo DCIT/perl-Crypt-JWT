@@ -764,6 +764,11 @@ sub _decode_jwe {
   croak "JWE: invalid iv part"     if $b64u_iv     && !$iv;
   croak "JWE: invalid tag part"    if $b64u_tag    && !$tag;
 
+  # RFC 7516 section 7.2.1: use the same JOSE Header for key lookup,
+  # algorithm checks and decryption. Keep the protected header last so
+  # unprotected parameters cannot override its values.
+  $header = { %$shared_unprotected, %$unprotected, %$header };
+
   my $key;
   if (exists $args{key}) {
     $key = defined $args{keypass} ? [$args{key}, $args{keypass}] : $args{key};
@@ -785,14 +790,6 @@ sub _decode_jwe {
   my $effective_alg = defined $header->{alg} && $header->{alg} eq 'dir' ? $header->{enc} : $header->{alg};
   _check_jwk_constraints($key, $effective_alg, 'JWE');
 
-  # SECURITY INVARIANT: merge order matters. The protected header (%$header)
-  # MUST come last so its values win over the unprotected/shared-unprotected
-  # ones (which travel outside the AEAD and are attacker-mutable). Crypto-
-  # critical fields - 'alg', 'enc', 'epk', 'p2c', 'p2s', 'iv', 'tag', 'zip',
-  # 'apu', 'apv' - are read from this merged hash by _decrypt_jwe_cek and
-  # below; flipping the order, or letting _decrypt_jwe_cek run against an
-  # attacker-controlled header, breaks the JWE security model.
-  $header = { %$shared_unprotected, %$unprotected, %$header };
   my $cek = _decrypt_jwe_cek($ecek, $key, $header);
   my $aad = defined $b64u_aad ? "$b64u_header.$b64u_aad" : $b64u_header;
   my $payload = _decrypt_jwe_payload($cek, $header->{enc}, $aad, $ct, $iv, $tag);
@@ -1351,6 +1348,9 @@ B<Since: 0.019> An alternative structure (used e.g. by L<https://www.googleapis.
 
 When the token header contains a C<kid> item, the corresponding key is looked up in the C<kid_keys> list and used for token
 decoding (you do not need to pass the explicit key via the C<key> parameter). Add a C<kid> header on the encode side via L</extra_headers>.
+
+For flattened JWE, C<kid_keys> lookup uses the combined JOSE header. The C<kid> and C<alg> parameters
+can each appear in C<protected>, C<header> (per-recipient) or C<unprotected> (shared).
 
 B<INCOMPATIBLE CHANGE Since: 0.023> When C<kid_keys> is specified, decoding croaks if the token header does not contain a C<kid> value or
 if the C<kid> was not found in C<kid_keys>.

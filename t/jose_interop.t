@@ -112,13 +112,35 @@ my $jwks = {keys => [
   {kty => 'oct', kid => '0', k => encode_b64u($key)},
   {kty => 'oct', kid => '',  k => encode_b64u('fedcba9876543210')},
 ]};
+my %flat = (%dir, serialization => 'flattened', payload => 'test');
 for my $jwk (@{$jwks->{keys}}) {
   my $kid = $jwk->{kid};
   for my $opts ({alg => 'HS256'}, {alg => 'dir', enc => 'A128GCM'}) {
     my $token = encode_jwt(%$opts, key => $jwk, payload => 'test', extra_headers => {kid => $kid});
     check_payload("$opts->{alg} JWKS lookup for kid '$kid'", 'test', token => $token, kid_keys => $jwks);
   }
+  for my $where (qw(extra_headers unprotected_headers shared_unprotected_headers)) {
+    my $token = encode_jwt(%flat, key => $jwk, $where => {kid => $kid});
+    check_payload("flattened JWE kid '$kid' in $where", 'test', token => $token, kid_keys => $jwks);
+  }
 }
+
+my $protected = decode_json(encode_jwt(%flat, extra_headers => {kid => '0'}));
+$protected->{header} = {kid => ''};
+check_payload('unprotected kid cannot override protected kid', 'test',
+              token => encode_json($protected), kid_keys => $jwks);
+
+my $unknown = decode_json(encode_jwt(%flat, extra_headers => {kid => 'unknown'}));
+$unknown->{header} = {kid => '0'};
+for my $case (
+  ['missing kid', encode_jwt(%flat)],
+  ['unknown shared kid', encode_jwt(%flat, shared_unprotected_headers => {kid => 'unknown'})],
+  ['unknown protected kid with known recipient kid', encode_json($unknown)],
+) {
+  eval { decode_jwt(token => $case->[1], kid_keys => $jwks) };
+  like($@, qr/JWE: kid_keys lookup failed/, "flattened JWE rejects $case->[0]");
+}
+
 my $no_kid = encode_jwt(alg => 'HS256', key => $key, payload => 'test');
 eval { decode_jwt(token => $no_kid, kid_keys => $jwks) };
 like($@, qr/kid_keys lookup failed/, 'missing kid remains distinct from an empty kid');

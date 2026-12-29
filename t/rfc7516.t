@@ -105,6 +105,18 @@ my $plain_pksp = "Live long and prosper.";
   is($header->{jku}, "https://server.example.com/keys.jwks",     "A.5 header jku (shared)");
   is($header->{kid}, "7",                                        "A.5 header kid (per-recipient)");
   is($payload, $plain_pksp,                                      "A.5 plaintext recovered");
+
+  # Both kid and alg are in the per-recipient header, only enc is protected.
+  my $jwks = { keys => [{ %$jwk, kid => '7', alg => 'A128KW' }] };
+  my %args = (token => $flat, kid_keys => $jwks, decode_payload => 0);
+  my $plain = eval { decode_jwt(%args, accepted_alg => 'A128KW', accepted_enc => 'A128CBC-HS256') };
+  is($plain, $plain_pksp, 'A.5 key lookup with per-recipient kid and alg') or diag $@;
+
+  eval { decode_jwt(%args, accepted_alg => 'A256KW') };
+  like($@, qr/alg 'A128KW' not accepted_alg/, 'A.5 enforce accepted_alg on per-recipient alg');
+  $jwks->{keys}[0]{alg} = 'A256KW';
+  eval { decode_jwt(%args) };
+  like($@, qr/JWK 'alg' .* does not match token alg/, 'A.5 enforce JWK alg on per-recipient alg');
 }
 
 done_testing;

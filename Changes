@@ -12,6 +12,7 @@ Changes for Crypt-JWT distribution
         - fix: ECDH-ES supports X25519 in direct key agreement mode.
         - fix: decode_jwt accepts negative NumericDates and values in scientific notation for exp, nbf and iat.
         - fix: encode_jwt omits empty unprotected headers in flattened JWS and JWE.
+        - fix: kid_keys lookup uses all three header locations in flattened JWE (RFC 7516 section 7.2).
 
 0.039   2026-12-18
         - fix: RSA1_5 decryption no longer reveals padding errors (RFC 7516 section 11.5)

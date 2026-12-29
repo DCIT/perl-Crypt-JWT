@@ -266,6 +266,9 @@ Named arguments:
     When the token header contains a `kid` item, the corresponding key is looked up in the `kid_keys` list and used for token
     decoding (you do not need to pass the explicit key via the `key` parameter). Add a `kid` header on the encode side via ["extra\_headers"](#extra_headers).
 
+    For flattened JWE, `kid_keys` lookup uses the combined JOSE header. The `kid` and `alg` parameters
+    can each appear in `protected`, `header` (per-recipient) or `unprotected` (shared).
+
     **INCOMPATIBLE CHANGE Since: 0.023** When `kid_keys` is specified, decoding croaks if the token header does not contain a `kid` value or
     if the `kid` was not found in `kid_keys`.
 
