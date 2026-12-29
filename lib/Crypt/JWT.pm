@@ -975,12 +975,13 @@ sub encode_jwt {
     }
     elsif ($ser eq 'flattened') { # https://tools.ietf.org/html/rfc7516#section-7.2.2
       my $token = {
-        protected     => $b64u_header,
-        encrypted_key => $b64u_ecek,
-        iv            => $b64u_iv,
-        ciphertext    => $b64u_ct,
-        tag           => $b64u_tag,
+        protected  => $b64u_header,
+        iv         => $b64u_iv,
+        ciphertext => $b64u_ct,
+        tag        => $b64u_tag,
       };
+      # RFC 7516 section 7.2.1 requires omitting an empty encrypted key.
+      $token->{encrypted_key} = $b64u_ecek if length $b64u_ecek;
       # header: JWE Per-Recipient Unprotected Header when the JWE Per-Recipient Unprotected Header
       $token->{header} = \%{$args{unprotected_headers}} if ref $args{unprotected_headers} eq 'HASH';
       # unprotected: JWE Shared Unprotected Header
@@ -1024,6 +1025,11 @@ sub decode_jwt {
     }
     elsif ($hash->{ciphertext} && $hash->{protected}) {
       # Flattened JWE JSON Serialization
+      $hash->{encrypted_key} = '' unless exists $hash->{encrypted_key};
+      for my $name (qw(header unprotected)) {
+        $hash->{$name} = {} unless exists $hash->{$name};
+        croak "JWE: invalid '$name' (expected a JSON object)" unless ref $hash->{$name} eq 'HASH';
+      }
       ($header, $payload) = _decode_jwe($hash->{protected}, $hash->{encrypted_key}, $hash->{iv}, $hash->{ciphertext}, $hash->{tag}, $hash->{aad}, $hash->{header}, $hash->{unprotected}, %args);
     }
     else {

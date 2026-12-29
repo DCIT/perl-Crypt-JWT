@@ -1,8 +1,10 @@
 use strict;
 use warnings;
-use Test::More tests => 4;
+use Test::More;
 
 use Crypt::JWT qw(decode_jwt encode_jwt);
+use Crypt::PK::ECC;
+use JSON qw(encode_json decode_json);
 
 ### JWS - test case from https://github.com/Spomky-Labs/jose
 
@@ -27,8 +29,6 @@ is($header->{kid}, "e9bc097a-ce51-4036-9562-d2ade882db0d");
 #Example from RFC 7516 (JWE)
 
 {
-    require JSON;
-
     #https://tools.ietf.org/html/rfc7516#appendix-A.2.3
     my $jwk_hr = {
         kty => "RSA",
@@ -63,3 +63,42 @@ is($header->{kid}, "e9bc097a-ce51-4036-9562-d2ade882db0d");
     #diag explain $header;
     #diag explain $data;
 }
+
+# RFC 7516 sections 7.2.1 and 7.2.2
+my %args = (serialization => 'flattened', enc => 'A128GCM', payload => 'test');
+my $oct = '0123456789abcdef';
+for my $alg (qw(dir ECDH-ES)) {
+    my $key = $alg eq 'dir' ? $oct : Crypt::PK::ECC->new->generate_key('secp256r1');
+    my $token = encode_jwt(%args, alg => $alg, key => $key);
+    my $jwe = decode_json($token);
+    ok(!exists $jwe->{encrypted_key}, "$alg omits encrypted_key");
+    is(decode_jwt(token => $token, key => $key), 'test', "$alg without optional members");
+
+    $jwe->{encrypted_key} = '';
+    is(decode_jwt(token => encode_json($jwe), key => $key), 'test', "$alg accepts legacy empty encrypted_key");
+}
+
+my $wrapped = decode_json(encode_jwt(%args, alg => 'A128KW', key => $oct));
+ok(length $wrapped->{encrypted_key}, 'A128KW includes the wrapped key');
+for my $optional (
+    {},
+    { header => { kid => 'key1' } },
+    { unprotected => { typ => 'JWT' } },
+    { header => { kid => 'key1' }, unprotected => { typ => 'JWT' } },
+) {
+    my $token = encode_json({ %$wrapped, %$optional });
+    my ($hdr, $payload) = decode_jwt(token => $token, key => $oct, decode_header => 1);
+    my $label = join(' + ', 'protected', sort keys %$optional);
+    is($payload, 'test', "decrypt with $label");
+    is_deeply($hdr, { alg => 'A128KW', enc => 'A128GCM', map { %$_ } values %$optional }, "merge $label");
+}
+
+for my $name (qw(header unprotected)) {
+    for my $bad (undef, 0, []) {
+        my $token = encode_json({ %$wrapped, $name => $bad });
+        eval { decode_jwt(token => $token, key => $oct) };
+        like($@, qr/JWE: invalid '$name'/, "reject non-object $name");
+    }
+}
+
+done_testing;
