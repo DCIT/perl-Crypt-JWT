@@ -64,9 +64,17 @@ is($header->{kid}, "e9bc097a-ce51-4036-9562-d2ade882db0d");
     #diag explain $data;
 }
 
+my $oct = '0123456789abcdef';
+
+# RFC 7515 sections 7.2.1 and 7.2.2
+my %jws_args = (serialization => 'flattened', alg => 'HS256', key => $oct, payload => 'test');
+my $empty = decode_json(encode_jwt(%jws_args, unprotected_headers => {}));
+ok(!exists $empty->{header}, 'JWS omits empty header');
+my $nonempty = decode_json(encode_jwt(%jws_args, unprotected_headers => {kid => '0'}));
+is_deeply($nonempty->{header}, {kid => '0'}, 'JWS keeps nonempty header');
+
 # RFC 7516 sections 7.2.1 and 7.2.2
 my %args = (serialization => 'flattened', enc => 'A128GCM', payload => 'test');
-my $oct = '0123456789abcdef';
 for my $alg (qw(dir ECDH-ES)) {
     my $key = $alg eq 'dir' ? $oct : Crypt::PK::ECC->new->generate_key('secp256r1');
     my $token = encode_jwt(%args, alg => $alg, key => $key);
@@ -91,6 +99,18 @@ for my $optional (
     my $label = join(' + ', 'protected', sort keys %$optional);
     is($payload, 'test', "decrypt with $label");
     is_deeply($hdr, { alg => 'A128KW', enc => 'A128GCM', map { %$_ } values %$optional }, "merge $label");
+
+    my $jwe = decode_json(encode_jwt(%args, alg => 'A128KW', key => $oct,
+                                     unprotected_headers => $optional->{header} || {},
+                                     shared_unprotected_headers => $optional->{unprotected} || {}));
+    for my $name (qw(header unprotected)) {
+        if (exists $optional->{$name}) {
+            is_deeply($jwe->{$name}, $optional->{$name}, "keep $name with $label");
+        }
+        else {
+            ok(!exists $jwe->{$name}, "omit empty $name with $label");
+        }
+    }
 }
 
 for my $name (qw(header unprotected)) {

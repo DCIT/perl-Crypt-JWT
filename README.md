@@ -125,7 +125,7 @@ Named arguments:
         RSA1_5              private RSA key, see RSA-OAEP
         ECDH-ES             private ECC or X25519 key, perl HASH ref with JWK key structure,
                             a reference to SCALAR string with PEM or DER or JSON/JWK data,
-                            an instance of Crypt::PK::ECC
+                            an instance of Crypt::PK::ECC or Crypt::PK::X25519
         ECDH-ES+A128KW      private ECC or X25519 key, see ECDH-ES
         ECDH-ES+A192KW      private ECC or X25519 key, see ECDH-ES
         ECDH-ES+A256KW      private ECC or X25519 key, see ECDH-ES
@@ -618,7 +618,7 @@ Named arguments:
         RSA1_5              public RSA key, see RSA-OAEP
         ECDH-ES             public ECC or X25519 key, perl HASH ref with JWK key structure,
                             a reference to SCALAR string with PEM or DER or JSON/JWK data,
-                            an instance of Crypt::PK::ECC
+                            an instance of Crypt::PK::ECC or Crypt::PK::X25519
         ECDH-ES+A128KW      public ECC or X25519 key, see ECDH-ES
         ECDH-ES+A192KW      public ECC or X25519 key, see ECDH-ES
         ECDH-ES+A256KW      public ECC or X25519 key, see ECDH-ES
@@ -654,11 +654,13 @@ Named arguments:
 - unprotected\_headers
 
     A HASH ref with additional integrity-unprotected headers (JWS and JWE).
+    `encode_jwt` omits `header` for an empty hash.
     Not available for `compact` serialization.
 
 - shared\_unprotected\_headers
 
     A HASH ref with additional integrity-unprotected headers (JWE only).
+    `encode_jwt` omits `unprotected` for an empty hash.
     Not available for `compact` serialization.
 
 - aad

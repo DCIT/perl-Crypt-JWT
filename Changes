@@ -9,6 +9,9 @@ Changes for Crypt-JWT distribution
         - fix: encode_jwt omits empty aad in flattened JWE.
         - fix: encode_jwt validates PBES2 p2c and emits it as a JSON integer.
         - fix: kid_keys lookup accepts '0' and the empty string as key IDs.
+        - fix: ECDH-ES supports X25519 in direct key agreement mode.
+        - fix: decode_jwt accepts negative NumericDates and values in scientific notation for exp, nbf and iat.
+        - fix: encode_jwt omits empty unprotected headers in flattened JWS and JWE.
 
 0.039   2026-12-18
         - fix: RSA1_5 decryption no longer reveals padding errors (RFC 7516 section 11.5)

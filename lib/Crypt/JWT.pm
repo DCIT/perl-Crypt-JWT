@@ -334,8 +334,14 @@ sub _verify_header {
 sub _check_numeric_date {
   my ($payload, $claim) = @_;
   my $value = $payload->{$claim};
-  croak "JWT: $claim claim must be a NumericDate"
-    if !defined($value) || ref($value) || "$value" !~ /\A(?:0|[1-9][0-9]*)(?:\.[0-9]+)?\z/;
+  if (defined $value && !ref $value) {
+    # Keep accepting non-negative decimal strings for backwards compatibility.
+    return if "$value" =~ /\A(?:0|[1-9][0-9]*)(?:\.[0-9]+)?\z/;
+    # Negative and exponent forms must be JSON numbers. Use the original
+    # scalar since stringifying the copy can affect how JSON::XS encodes it.
+    return if looks_like_number($value) && encode_json([$payload->{$claim}]) =~ /\A\[-?[0-9]/;
+  }
+  croak "JWT: $claim claim must be a NumericDate";
 }
 
 sub _verify_claims {
@@ -953,16 +959,17 @@ sub encode_jwt {
 
   croak "JWT: missing 'alg'" unless $args{alg};
   my $ser = $args{serialization} || 'compact';
+  my $header = $args{unprotected_headers};
   if ($args{alg} =~ /^(none|EdDSA|Ed25519|Ed448|(HS|RS|PS)(256|384|512)|ES(256|256K|384|512))$/) {
     ###JWS
     my ($b64u_header, $b64u_payload, $b64u_signature) = _encode_jws(%args);
     if ($ser eq 'compact') { # https://tools.ietf.org/html/rfc7515#section-7.1
-      croak "JWT: cannot use 'unprotected_headers' with compact serialization" if defined $args{unprotected_headers};
+      croak "JWT: cannot use 'unprotected_headers' with compact serialization" if defined $header;
       return "$b64u_header.$b64u_payload.$b64u_signature";
     }
     elsif ($ser eq 'flattened') { # https://tools.ietf.org/html/rfc7515#section-7.2.2
       my $token = { protected => $b64u_header, payload => $b64u_payload, signature => $b64u_signature };
-      $token->{header} = \%{$args{unprotected_headers}} if ref $args{unprotected_headers} eq 'HASH';
+      $token->{header} = $header if ref($header) eq 'HASH' && keys %$header;
       return encode_json($token);
     }
     else {
@@ -971,11 +978,12 @@ sub encode_jwt {
   }
   elsif ($args{alg} =~ /^(dir|A(128|192|256)KW|A(128|192|256)GCMKW|PBES2-(HS256\+A128KW|HS384\+A192KW|HS512\+A256KW)|RSA-OAEP|RSA-OAEP-256|RSA1_5|ECDH-ES\+A(128|192|256)KW|ECDH-ES)$/) {
     ### JWE
+    my $shared = $args{shared_unprotected_headers};
     my ($b64u_header, $b64u_ecek, $b64u_iv, $b64u_ct, $b64u_tag, $b64u_aad) = _encode_jwe(%args);
     if ($ser eq 'compact') { # https://tools.ietf.org/html/rfc7516#section-7.1
       croak "JWT: cannot use 'aad' with compact serialization" if defined $args{aad};
-      croak "JWT: cannot use 'unprotected_headers' with compact serialization" if defined $args{unprotected_headers};
-      croak "JWT: cannot use 'shared_unprotected_headers' with compact serialization" if defined $args{shared_unprotected_headers};
+      croak "JWT: cannot use 'unprotected_headers' with compact serialization" if defined $header;
+      croak "JWT: cannot use 'shared_unprotected_headers' with compact serialization" if defined $shared;
       return "$b64u_header.$b64u_ecek.$b64u_iv.$b64u_ct.$b64u_tag";
     }
     elsif ($ser eq 'flattened') { # https://tools.ietf.org/html/rfc7516#section-7.2.2
@@ -987,10 +995,8 @@ sub encode_jwt {
       };
       # RFC 7516 section 7.2.1 requires omitting an empty encrypted key.
       $token->{encrypted_key} = $b64u_ecek if length $b64u_ecek;
-      # header: JWE Per-Recipient Unprotected Header when the JWE Per-Recipient Unprotected Header
-      $token->{header} = \%{$args{unprotected_headers}} if ref $args{unprotected_headers} eq 'HASH';
-      # unprotected: JWE Shared Unprotected Header
-      $token->{unprotected} = \%{$args{shared_unprotected_headers}} if ref $args{shared_unprotected_headers} eq 'HASH';
+      $token->{header} = $header if ref($header) eq 'HASH' && keys %$header;
+      $token->{unprotected} = $shared if ref($shared) eq 'HASH' && keys %$shared;
       # aad: Additional Authenticated Data (AAD)
       $token->{aad} = $b64u_aad if defined $b64u_aad;
       return encode_json($token);
@@ -1205,7 +1211,7 @@ Overview of supported keys:
  RSA1_5              private RSA key, see RSA-OAEP
  ECDH-ES             private ECC or X25519 key, perl HASH ref with JWK key structure,
                      a reference to SCALAR string with PEM or DER or JSON/JWK data,
-                     an instance of Crypt::PK::ECC
+                     an instance of Crypt::PK::ECC or Crypt::PK::X25519
  ECDH-ES+A128KW      private ECC or X25519 key, see ECDH-ES
  ECDH-ES+A192KW      private ECC or X25519 key, see ECDH-ES
  ECDH-ES+A256KW      private ECC or X25519 key, see ECDH-ES
@@ -1732,7 +1738,7 @@ A key used for token encryption (JWE) or token signing (JWS). The value depends 
  RSA1_5              public RSA key, see RSA-OAEP
  ECDH-ES             public ECC or X25519 key, perl HASH ref with JWK key structure,
                      a reference to SCALAR string with PEM or DER or JSON/JWK data,
-                     an instance of Crypt::PK::ECC
+                     an instance of Crypt::PK::ECC or Crypt::PK::X25519
  ECDH-ES+A128KW      public ECC or X25519 key, see ECDH-ES
  ECDH-ES+A192KW      public ECC or X25519 key, see ECDH-ES
  ECDH-ES+A256KW      public ECC or X25519 key, see ECDH-ES
@@ -1768,11 +1774,13 @@ You can also use this to specify a C<kid> value (see L</kid_keys>):
 =item unprotected_headers
 
 A HASH ref with additional integrity-unprotected headers (JWS and JWE).
+C<encode_jwt> omits C<header> for an empty hash.
 Not available for C<compact> serialization.
 
 =item shared_unprotected_headers
 
 A HASH ref with additional integrity-unprotected headers (JWE only).
+C<encode_jwt> omits C<unprotected> for an empty hash.
 Not available for C<compact> serialization.
 
 =item aad

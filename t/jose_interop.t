@@ -42,6 +42,37 @@ for my $bits (128, 192, 256) {
 my $zero_ct = 'eyJhbGciOiJkaXIiLCJlbmMiOiJBMTI4R0NNIn0..naulb0WDSmExVlX2.MA.ZGyVUlGgzGsjjq6Vi2W-Vg';
 check_payload('one-byte ciphertext 0x30', 'x', key => $key, token => $zero_ct);
 
+# JavaScript jose 6.3.1, direct ECDH-ES with X25519, apu=Alice and apv=Bob.
+my $x25519 = {
+  kty => 'OKP', crv => 'X25519',
+  x => 'vtQLyxRJSesZMNjpKWqaUyq3CG6pViD7392A3pjhXks',
+  d => 'wFae34eWY3UY71QbQjP5J6PfvBGdfWuVxS75swseNE8',
+};
+my $direct = 'eyJhbGciOiJFQ0RILUVTIiwiZW5jIjoiQTI1NkNCQy1IUzUxMiIsImVwayI6eyJ4IjoiWGVkcmZWb0p3c1E1SUw3eTZ0NTROMk9xODY0NVV0dkRkN0pNNVc0cXVVQSIsImNydiI6IlgyNTUxOSIsImt0eSI6Ik9LUCJ9LCJhcHUiOiJRV3hwWTJVIiwiYXB2IjoiUW05aSJ9..8-nh51CXHPpaAMEhmj7JxA.PpDxcRALGQN17DhseTuxMQ.12D2VhaYUC0K-qWGWRIfTBoHKXdhVmGeBonUNLBvGhY';
+check_payload('X25519 ECDH-ES with A256CBC-HS512', 'test', key => $x25519, token => $direct);
+
+# Perl can stringify small or large JSON numbers using an exponent.
+for my $json (
+  '{"nbf":-1,"iat":0.000001,"exp":1e+30}',
+  '{"nbf":1e-6,"iat":-1.5,"exp":1E30}',
+  '{"nbf":"1.0","iat":"0","exp":"9999999999"}', # legacy decimal strings
+) {
+  my $token = encode_jwt(alg => 'HS256', key => $key, payload => $json);
+  my $claims = eval { decode_jwt(token => $token, key => $key, verify_iat => 1) };
+  is_deeply($claims, decode_json($json), "accept NumericDates $json") or diag $@;
+}
+for my $case (['exp', -1], ['nbf', 1e30], ['iat', 1e30]) {
+  my ($claim, $value) = @$case;
+  my $token = encode_jwt(alg => 'HS256', key => $key, payload => {$claim => $value});
+  eval { decode_jwt(token => $token, key => $key, "verify_$claim" => 1) };
+  like($@, qr/JWT: $claim claim check failed/, "enforce $claim time check for $value");
+}
+for my $bad ('"-1"', '"1e-6"', '"NaN"', '"Inf"', 'false', '[]') {
+  my $token = encode_jwt(alg => 'HS256', key => $key, payload => qq({"nbf":$bad}));
+  eval { decode_jwt(token => $token, key => $key) };
+  like($@, qr/JWT: nbf claim must be a NumericDate/, "reject non-numeric nbf $bad");
+}
+
 my %pbes = (alg => 'PBES2-HS256+A128KW', enc => 'A128GCM', key => $key, payload => 'test');
 for my $ser (qw(compact flattened)) {
   my $jws = encode_jwt(alg => 'HS256', key => $key, payload => '0', serialization => $ser);

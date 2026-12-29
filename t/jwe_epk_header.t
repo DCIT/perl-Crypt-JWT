@@ -19,10 +19,9 @@ my %keys = (
 );
 
 for my $crv (sort keys %keys) {
-  # ECDH-ES (direct) is implemented for EC keys only
-  my @algs = ('ECDH-ES+A128KW', 'ECDH-ES+A256KW', $crv eq 'X25519' ? () : 'ECDH-ES');
-  for my $alg (@algs) {
-    my $token  = encode_jwt(payload => 'test', alg => $alg, enc => 'A128GCM', key => $keys{$crv});
+  my $public = decode_json($keys{$crv}->export_key_jwk('public'));
+  for my $alg (qw(ECDH-ES ECDH-ES+A128KW ECDH-ES+A192KW ECDH-ES+A256KW)) {
+    my $token  = encode_jwt(payload => 'test', alg => $alg, enc => 'A128GCM', key => $public);
     my $header = decode_json(decode_b64u((split /\./, $token)[0]));
     is(ref $header->{epk}, 'HASH', "$crv $alg: epk is a JSON object");
     is(eval { $header->{epk}{crv} }, $crv, "$crv $alg: epk crv");

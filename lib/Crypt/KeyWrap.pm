@@ -281,9 +281,25 @@ sub _concat_kdf {
   return substr($data, 0, $key_size);
 }
 
+sub _ecdh_generate_ephemeral {
+  my ($key, $where) = @_;
+  return Crypt::PK::ECC->new->generate_key($key->curve2hash) if ref($key) eq 'Crypt::PK::ECC';
+  return Crypt::PK::X25519->new->generate_key if ref($key) eq 'Crypt::PK::X25519';
+  croak "$where: no Crypt::PK::(ECC|X25519)";
+}
+
+sub _ecdh_import_ephemeral {
+  my ($key, $epk, $where) = @_;
+  my $class = ref $key;
+  croak "$where: no Crypt::PK::(ECC|X25519)" unless $class eq 'Crypt::PK::ECC' || $class eq 'Crypt::PK::X25519';
+  croak "$where: no private key" unless $key->is_private;
+  return $epk if ref($epk) eq $class;
+  return $class->new(ref $epk ? $epk : \$epk);
+}
+
 sub ecdh_key_wrap {
   my ($kek_public, $enc, $apu, $apv) = @_;
-  croak "ecdh_key_wrap: no Crypt::PK::ECC" unless ref $kek_public eq 'Crypt::PK::ECC';
+  my $ephemeral = _ecdh_generate_ephemeral($kek_public, 'ecdh_key_wrap');
   my $encryption_key_size = 256;
   if ($enc =~ /^A(128|192|256)CBC-HS/) {
     $encryption_key_size = $1*2;
@@ -291,7 +307,6 @@ sub ecdh_key_wrap {
   if ($enc =~ /^A(128|192|256)GCM/) {
     $encryption_key_size = $1;
   }
-  my $ephemeral = Crypt::PK::ECC->new()->generate_key($kek_public->curve2hash);
   my $shared_secret = $ephemeral->shared_secret($kek_public);
   my $ct_data = _concat_kdf('SHA256', $encryption_key_size/8, $shared_secret, $enc, $apu, $apv);
   return ($ct_data, $ephemeral->export_key_jwk('public'));
@@ -299,8 +314,7 @@ sub ecdh_key_wrap {
 
 sub ecdh_key_unwrap {
   my ($kek_private, $enc, $epk, $apu, $apv) = @_;
-  croak "ecdh_key_unwrap: no Crypt::PK::ECC" unless ref $kek_private eq 'Crypt::PK::ECC';
-  croak "ecdh_key_unwrap: no private key" unless $kek_private->is_private;
+  my $ephemeral = _ecdh_import_ephemeral($kek_private, $epk, 'ecdh_key_unwrap');
   my $encryption_key_size = 256;
   if ($enc =~ /^A(128|192|256)CBC-HS/) {
     $encryption_key_size = $1*2;
@@ -308,7 +322,6 @@ sub ecdh_key_unwrap {
   if ($enc =~ /^A(128|192|256)GCM/) {
     $encryption_key_size = $1;
   }
-  my $ephemeral = ref($epk) eq 'Crypt::PK::ECC' ? $epk : Crypt::PK::ECC->new(ref $epk ? $epk : \$epk);
   my $shared_secret = $kek_private->shared_secret($ephemeral);
   my $pt_data = _concat_kdf('SHA256', $encryption_key_size/8, $shared_secret, $enc, $apu, $apv);
   return $pt_data;
@@ -316,17 +329,10 @@ sub ecdh_key_unwrap {
 
 sub ecdhaes_key_wrap {
   my ($kek_public, $pt_data, $alg, $apu, $apv) = @_;
-  croak "ecdhaes_key_wrap: no Crypt::PK::(ECC|X25519)" unless ref($kek_public) =~ /^Crypt::PK::(ECC|X25519)$/;
+  my $ephemeral = _ecdh_generate_ephemeral($kek_public, 'ecdhaes_key_wrap');
   my $encryption_key_size = 256;
   if ($alg =~ /^ECDH-ES\+A(128|192|256)KW$/) {
     $encryption_key_size = $1;
-  }
-  my $ephemeral;
-  if (ref($kek_public) eq 'Crypt::PK::ECC') {
-    $ephemeral = Crypt::PK::ECC->new->generate_key($kek_public->curve2hash);
-  }
-  else {
-    $ephemeral = Crypt::PK::X25519->new->generate_key();
   }
   my $shared_secret = $ephemeral->shared_secret($kek_public);
   my $kek = _concat_kdf('SHA256', $encryption_key_size/8, $shared_secret, $alg, $apu, $apv);
@@ -336,18 +342,10 @@ sub ecdhaes_key_wrap {
 
 sub ecdhaes_key_unwrap {
   my ($kek_private, $ct_data, $alg, $epk, $apu, $apv) = @_;
-  croak "ecdhaes_key_unwrap: no Crypt::PK::(ECC|X25519)" unless ref($kek_private) =~ /^Crypt::PK::(ECC|X25519)$/;
-  croak "ecdhaes_key_unwrap: no private key" unless $kek_private->is_private;
+  my $ephemeral = _ecdh_import_ephemeral($kek_private, $epk, 'ecdhaes_key_unwrap');
   my $encryption_key_size = 256;
   if ($alg =~ /^ECDH-ES\+A(128|192|256)KW$/) {
     $encryption_key_size = $1;
-  }
-  my $ephemeral;
-  if (ref($kek_private) eq 'Crypt::PK::ECC') {
-    $ephemeral = ref($epk) eq 'Crypt::PK::ECC' ? $epk : Crypt::PK::ECC->new(ref $epk ? $epk : \$epk);
-  }
-  else {
-    $ephemeral = ref($epk) eq 'Crypt::PK::X25519' ? $epk : Crypt::PK::X25519->new(ref $epk ? $epk : \$epk);
   }
   my $shared_secret = $kek_private->shared_secret($ephemeral);
   my $kek = _concat_kdf('SHA256', $encryption_key_size/8, $shared_secret, $alg, $apu, $apv);
