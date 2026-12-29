@@ -159,6 +159,8 @@ for my $case (['flattened', encode_json($raw_jws)], ['compact', $raw_compact]) {
     eval { decode_jwt(token => $token, key => $hs, decode_payload => 0, ignore_signature => $ignore) };
     like($@, qr/JWS: .*b64/, "$ser rejects unencoded payload, ignore_signature=$ignore");
   }
+  check_payload("$ser jose 6.3.1 unencoded bytes", $ser eq 'compact' ? 'signed-text' : 'signed text',
+                token => $token, key => $hs, unencoded_payload => 1);
   my %opts = (alg => 'HS256', key => $hs, payload => 'signed text', serialization => $ser);
   eval { encode_jwt(%opts, extra_headers => {b64 => JSON::false, crit => ['b64']}) };
   like($@, qr/JWS: .*b64/, "$ser cannot sign with b64=false");
@@ -192,6 +194,10 @@ my $jws = {
   signature => 'y64aOv4Y8poKCy_SA9LTrkSNh-5Qe-K7povufp1Wzoo',
 };
 check_payload('JWS without protected', 'test', token => encode_json($jws), key => $hs, accepted_alg => 'HS256');
+my %detached = %$jws;
+delete $detached{payload};
+check_payload('detached JWS without protected', 'test', token => encode_json(\%detached),
+              key => $hs, accepted_alg => 'HS256', detached_payload => 'test');
 for my $header ({b64 => JSON::false}, {crit => ['b64']}) {
   my ($name) = keys %$header;
   my $token = encode_json({%$jws, header => {alg => 'HS256', %$header}});

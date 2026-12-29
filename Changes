@@ -17,7 +17,9 @@ Changes for Crypt-JWT distribution
         - fix: decode_jwt accepts flattened JWS with an unprotected alg.
         - fix: decode_jwt rejects an unprotected JWE zip parameter (RFC 7516 section 4.1.3).
         - fix: scalar verify_typ compares strings case-insensitively and assumes application/ when no slash is present.
-        - fix: encode_jwt and decode_jwt reject unencoded JWS payloads (b64=false) and unsupported critical JWS headers.
+        - fix: encode_jwt and decode_jwt reject unsupported critical JWS headers.
+        - add unencoded_payload for standalone JWS with b64=false (RFC 7797). JWTs still require base64url.
+        - add detached and detached_payload for compact and flattened JWS (RFC 7515 Appendix F).
         - add RSA-OAEP-384 and RSA-OAEP-512 support for JWE.
         - fix: encode_jwt and decode_jwt reject overlapping header names in flattened JWS and JWE.
         - key_from_jwk_header accepts Ed25519 public keys for Ed25519 and EdDSA signatures.

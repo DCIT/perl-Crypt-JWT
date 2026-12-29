@@ -28,10 +28,12 @@ For flattened JWS and JWE, each header parameter name may appear in only one
 of `protected`, `header` or (for JWE) `unprotected`. Both `encode_jwt`
 and `decode_jwt` reject duplicate names even when the values are identical.
 
-Crypt::JWT requires base64url-encoded JWS payloads, as specified for JWTs in
+JWTs require base64url-encoded payloads as specified in
 [RFC 7797 section 7](https://www.rfc-editor.org/rfc/rfc7797.html#section-7).
-Both `encode_jwt` and `decode_jwt` reject `b64=false` and unsupported critical JWS headers.
-For JWS, the only supported `crit` value is `["b64"]` with `b64=true`. Both header parameters must be protected.
+For standalone JWS, `encode_jwt` and `decode_jwt` also support detached
+and unencoded payloads. Both functions reject `b64=false` by default.
+The only supported JWS critical extension is `b64`. Both `b64` and
+`crit` must be protected.
 
 For JWE, both functions reject `crit` because Crypt::JWT supports no critical
 JWE extensions. The `zip` parameter must be in the protected header.
@@ -359,6 +361,27 @@ Named arguments:
         my $payload = decode_jwt(token=>$t, key=>$k, accepted_enc=>['A192GCM','A256GCM']);
         my $payload = decode_jwt(token=>$t, key=>$k, accepted_enc=>qr/^A(128|192|256)GCM$/);
 
+- detached\_payload
+
+    **Since: 0.040** Supply the exact external payload octets for a detached JWS
+    ([RFC 7515 Appendix F](https://www.rfc-editor.org/rfc/rfc7515.html#appendix-F)).
+    Pass the original bytes even when the signature uses base64url encoding.
+    The compact middle segment must be empty. A flattened JWS must omit
+    `payload` entirely. An empty external string is valid.
+
+        my $bytes = decode_jwt(token => $jws, key => $key, accepted_alg => 'HS256',
+                               detached_payload => $content);
+
+- unencoded\_payload
+
+    **Since: 0.040** Set to `1` to require a standalone JWS with protected
+    `b64=false` and `crit=["b64"]`. The default rejects this encoding.
+    Use the same setting as the signer, independently of whether the payload
+    is detached. Do not enable this option for JWTs.
+
+        my $bytes = decode_jwt(token => $jws, key => $key, accepted_alg => 'HS256',
+                               unencoded_payload => 1, detached_payload => $content);
+
 - decode\_payload
 
     `0` - do not decode payload, return it as a raw string (octets).
@@ -366,6 +389,8 @@ Named arguments:
     `1` - decode payload from JSON string, return it as perl hash ref (or array ref) - decode\_json failure means fatal error (croak).
 
     `undef` (default) - if possible decode payload from JSON string, if decode\_json fails return payload as a raw string (octets).
+    With `detached_payload` or `unencoded_payload => 1`, the default is
+    to return octets. Set `decode_payload => 1` to parse JSON explicitly.
 
 - decode\_header
 
@@ -541,6 +566,31 @@ Named arguments:
         my $token = encode_jwt(payload=>"any raw data",  key=>$k, alg=>'HS256');
         my $token = encode_jwt(payload=>{a=>1, b=>2},    key=>$k, alg=>'HS256');
         my $token = encode_jwt(payload=>[11,22,33,44],   key=>$k, alg=>'HS256');
+
+- detached
+
+    **Since: 0.040** Set to `1` to sign the full JWS payload and omit it from the
+    result. Compact serialization produces `header..signature`. Flattened JSON
+    omits the `payload` member. The signing input still uses base64url by default.
+    Send the exact payload bytes separately, after any serialization or compression.
+
+        my $jws = encode_jwt(alg => 'HS256', key => $key, payload => $content,
+                             detached => 1);
+
+- unencoded\_payload
+
+    **Since: 0.040** Set to `1` for a standalone JWS that signs the payload
+    octets directly ([RFC 7797](https://www.rfc-editor.org/rfc/rfc7797.html)).
+    This adds `b64=false` and `crit=["b64"]` to the protected header.
+    JWTs cannot use this option.
+
+    An inline compact payload may contain printable ASCII, including spaces,
+    except for a period. An inline flattened payload must be valid UTF-8
+    representing assigned Unicode characters. Use `detached => 1` for
+    arbitrary bytes, including binary data and periods.
+
+        my $jws = encode_jwt(alg => 'HS256', key => $key, payload => $content,
+                             unencoded_payload => 1, detached => 1);
 
 - alg
 

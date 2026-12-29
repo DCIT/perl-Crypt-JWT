@@ -41,6 +41,8 @@ my $RSA_JWE_ALG = qr/RSA(?:1_5|-OAEP(?:-256|-384|-512)?)/;
 # Compact JWE can have empty ciphertext (fourth segment). Reject padding alone.
 my $TOKEN_RE_STRICT  = qr/^([a-zA-Z0-9_-]+)=*\.([a-zA-Z0-9_-]*)=*\.([a-zA-Z0-9_-]*)=*(?:\.(?!=)([a-zA-Z0-9_-]*)=*\.([a-zA-Z0-9_-]+)=*)?$/;
 my $TOKEN_RE_PADDING = qr/^([a-zA-Z0-9_-]+=*)\.([a-zA-Z0-9_-]*=*)\.([a-zA-Z0-9_-]*=*)(?:\.(?!=)([a-zA-Z0-9_-]*=*)\.([a-zA-Z0-9_-]+=*))?$/;
+# RFC 7797 section 5.2. An '=' in the middle field is payload data.
+my $JWS_UNENCODED_RE = qr/\A([a-zA-Z0-9_-]+=*)\.([\x20-\x2D\x2F-\x7E]*)\.([a-zA-Z0-9_-]*=*)\z/;
 
 # JWS: https://tools.ietf.org/html/rfc7515
 # JWE: https://tools.ietf.org/html/rfc7516
@@ -836,6 +838,7 @@ sub _encode_jwe {
 
 sub _decode_jwe {
   my ($b64u_header, $b64u_ecek, $b64u_iv, $b64u_ct, $b64u_tag, $b64u_aad, $unprotected, $shared_unprotected, %args) = @_;
+  croak "JWE: detached and unencoded payloads require JWS" if exists $args{detached_payload} || $args{unencoded_payload};
   my $header = _b64u_to_hash($b64u_header);
   my $ecek   = decode_b64u($b64u_ecek);
   my $ct     = decode_b64u($b64u_ct);
@@ -888,10 +891,10 @@ sub _decode_jwe {
 }
 
 sub _sign_jws {
-  my ($b64u_header, $b64u_payload, $alg, $key) = @_;
+  my ($b64u_header, $signing_payload, $alg, $key) = @_;
   return '' if $alg eq 'none'; # no integrity
   my $sig;
-  my $data = "$b64u_header.$b64u_payload";
+  my $data = "$b64u_header.$signing_payload";
   if ($alg =~ /^HS(256|384|512)$/) { # HMAC integrity
     $key = _prepare_oct_key($key);
     croak "JWS: HMAC key shorter than minimum ($MIN_HMAC_KEY_LEN bytes)" if length($key) < $MIN_HMAC_KEY_LEN;
@@ -920,10 +923,10 @@ sub _sign_jws {
 }
 
 sub _verify_jws {
-  my ($b64u_header, $b64u_payload, $b64u_sig, $alg, $key) = @_;
+  my ($b64u_header, $signing_payload, $b64u_sig, $alg, $key) = @_;
   my $sig = decode_b64u($b64u_sig);
   croak "JWS: invalid sig part" if $b64u_sig && !$sig;
-  my $data = "$b64u_header.$b64u_payload";
+  my $data = "$b64u_header.$signing_payload";
 
   if ($alg eq 'none' ) { # no integrity
     return 1;
@@ -957,14 +960,12 @@ sub _verify_jws {
 }
 
 sub _check_jws_headers {
-  my ($protected, $unprotected) = @_;
+  my ($protected, $unprotected, $unencoded) = @_;
   for my $name (qw(b64 crit)) {
     croak "JWS: '$name' must be protected" if ref($unprotected) eq 'HASH' && exists $unprotected->{$name};
   }
-  # RFC 7797 section 7 requires JWTs to use base64url-encoded payloads.
   if (exists $protected->{b64}) {
     croak "JWS: 'b64' must be a JSON boolean" unless JSON::is_bool($protected->{b64});
-    croak "JWS: unencoded payloads (b64=false) are not supported" unless $protected->{b64};
   }
   # RFC 7515 section 4.1.11: b64 is the only critical extension we understand.
   if (exists $protected->{crit}) {
@@ -973,6 +974,26 @@ sub _check_jws_headers {
       unless ref($crit) eq 'ARRAY' && @$crit == 1 && defined $crit->[0]
           && $crit->[0] eq 'b64' && exists $protected->{b64};
   }
+  # RFC 7797 sections 6 and 7. Only opt-in standalone JWS can use b64=false.
+  if ($unencoded) {
+    croak "JWS: unencoded_payload requires b64=false" unless exists $protected->{b64} && !$protected->{b64};
+    croak "JWS: b64=false requires 'b64' in 'crit'" unless exists $protected->{crit};
+    for my $h ($protected, $unprotected) {
+      croak "JWS: JWTs cannot use b64=false" if ref($h) eq 'HASH' && defined $h->{typ}
+                                               && _normalize_typ($h->{typ}) eq 'application/jwt';
+    }
+  }
+  elsif (exists $protected->{b64} && !$protected->{b64}) {
+    croak "JWS: b64=false requires unencoded_payload";
+  }
+}
+
+# RFC 7797 section 5.3. The JSON string and the signed UTF-8 octets
+# represent the same characters, including any escaped by the JSON encoder.
+sub _check_jws_text {
+  my ($text) = @_;
+  croak "JWS: invalid Unicode in unencoded payload"
+    if $text =~ /[^\x00-\x{10ffff}]/ || $text =~ /[\p{Cs}\p{Cn}]/;
 }
 
 sub _encode_jws {
@@ -982,15 +1003,32 @@ sub _encode_jws {
   my $header  = $args{extra_headers} ? \%{$args{extra_headers}} : {};
   croak "JWS: missing 'payload'" if !defined $payload;
   croak "JWS: alg 'none' not allowed" if $alg eq 'none' && !$args{allow_none};
-  _check_jws_headers($header, $args{unprotected_headers});
+  my $unencoded = $args{unencoded_payload};
+  if ($unencoded) {
+    $header = { %$header };
+    $header->{b64} = JSON::false unless exists $header->{b64};
+    $header->{crit} = ['b64'] unless exists $header->{crit};
+  }
+  _check_jws_headers($header, $args{unprotected_headers}, $unencoded);
   # add claims to payload
   _add_claims($payload, %args) if ref $payload eq 'HASH';
   # serialize payload
   $payload = _payload_enc($payload);
   # compress payload
   $payload = _payload_zip($payload, $header, $args{zip}) if $args{zip}; # may set some header items
-  # encode payload
-  my $b64u_payload = encode_b64u($payload);
+  # Sign the full payload even when the serialized JWS omits it.
+  my $signing_payload = $unencoded ? $payload : encode_b64u($payload);
+  my $part = $args{detached} ? '' : $signing_payload;
+  if ($unencoded && !$args{detached}) {
+    if (($args{serialization} || '') eq 'flattened') {
+      croak "JWS: unencoded flattened payload must be UTF-8" unless utf8::decode($part);
+      _check_jws_text($part);
+    }
+    else {
+      croak "JWS: unencoded compact payload must be printable ASCII without periods"
+        if $part =~ /[^\x20-\x2D\x2F-\x7E]/;
+    }
+  }
   # prepare header
   $header->{alg} = $alg;
   if (($args{serialization} || '') eq 'flattened') {
@@ -1003,16 +1041,25 @@ sub _encode_jws {
   croak "JWS: missing 'key'" if !$args{key} && $alg ne 'none';
   my $key = defined $args{keypass} ? [$args{key}, $args{keypass}] : $args{key};
   # sign header
-  my $b64u_signature = _sign_jws($b64u_header, $b64u_payload, $alg, $key);
-  return ($b64u_header, $b64u_payload, $b64u_signature);
+  my $b64u_signature = _sign_jws($b64u_header, $signing_payload, $alg, $key);
+  return ($b64u_header, $part, $b64u_signature);
 }
 
 sub _decode_jws {
-  my ($b64u_header, $b64u_payload, $b64u_sig, $unprotected_header, %args) = @_;
+  my ($b64u_header, $part, $b64u_sig, $unprotected_header, %args) = @_;
   my $protected = _b64u_to_hash($b64u_header);
   croak "JWS: invalid header part" unless $protected;
   _check_disjoint_headers('JWS', $protected, $unprotected_header) if %$unprotected_header;
-  _check_jws_headers($protected, $unprotected_header);
+  my $unencoded = $args{unencoded_payload};
+  _check_jws_headers($protected, $unprotected_header, $unencoded);
+  my $detached = exists $args{detached_payload};
+  my $payload;
+  if ($detached) {
+    $payload = $args{detached_payload};
+    croak "JWS: detached_payload must be an octet string" unless defined $payload && !ref($payload);
+    $payload = _payload_enc($payload);
+    $part = $unencoded ? $payload : encode_b64u($payload);
+  }
   # RFC 7515 section 7.2.1: alg and kid can come from either header.
   # Only the protected header may supply an embedded key or enable compression.
   my $header = { %$unprotected_header, %$protected };
@@ -1043,13 +1090,15 @@ sub _decode_jws {
       croak "JWS: missing key" if !defined $key;
       _check_jwk_constraints($key, $alg, 'JWS');
 
-      my $valid = _verify_jws($b64u_header, $b64u_payload, $b64u_sig, $alg, $key);
+      my $valid = _verify_jws($b64u_header, $part, $b64u_sig, $alg, $key);
       croak "JWS: invalid signature" if !$valid;
     }
   }
-  my $payload = decode_b64u($b64u_payload);
+  $payload = $unencoded ? $part : decode_b64u($part) unless $detached;
   croak "JWS: invalid payload part" unless defined $payload;
   $payload = _payload_unzip($payload, $protected->{zip}) if $protected->{zip};
+  # Standalone JWS callers need the original octets unless they request JSON.
+  $args{decode_payload} = 0 if ($unencoded || $detached) && !defined $args{decode_payload};
   $payload = _payload_dec($payload, $args{decode_payload});
   _verify_claims($payload, %args); # croaks on error
   _verify_header($header, %args); # croaks on error
@@ -1060,17 +1109,19 @@ sub encode_jwt {
   my %args = @_;
 
   croak "JWT: missing 'alg'" unless $args{alg};
+  croak "JWS: use 'detached' to encode a detached payload" if exists $args{detached_payload};
   my $ser = $args{serialization} || 'compact';
   my $header = $args{unprotected_headers};
   if ($args{alg} =~ /^(none|EdDSA|Ed25519|Ed448|(HS|RS|PS)(256|384|512)|ES(256|256K|384|512))$/) {
     ###JWS
-    my ($b64u_header, $b64u_payload, $b64u_signature) = _encode_jws(%args);
+    my ($b64u_header, $part, $b64u_signature) = _encode_jws(%args);
     if ($ser eq 'compact') { # https://tools.ietf.org/html/rfc7515#section-7.1
       croak "JWT: cannot use 'unprotected_headers' with compact serialization" if defined $header;
-      return "$b64u_header.$b64u_payload.$b64u_signature";
+      return "$b64u_header.$part.$b64u_signature";
     }
     elsif ($ser eq 'flattened') { # https://tools.ietf.org/html/rfc7515#section-7.2.2
-      my $token = { protected => $b64u_header, payload => $b64u_payload, signature => $b64u_signature };
+      my $token = { protected => $b64u_header, signature => $b64u_signature };
+      $token->{payload} = $part unless $args{detached};
       $token->{header} = $header if ref($header) eq 'HASH' && keys %$header;
       return encode_json($token);
     }
@@ -1080,6 +1131,7 @@ sub encode_jwt {
   }
   elsif ($args{alg} =~ /^(dir|A(128|192|256)KW|A(128|192|256)GCMKW|PBES2-(HS256\+A128KW|HS384\+A192KW|HS512\+A256KW)|$RSA_JWE_ALG|ECDH-ES\+A(128|192|256)KW|ECDH-ES)$/) {
     ### JWE
+    croak "JWE: detached and unencoded payloads require JWS" if $args{detached} || $args{unencoded_payload};
     my $shared = $args{shared_unprotected_headers};
     my ($b64u_header, $b64u_ecek, $b64u_iv, $b64u_ct, $b64u_tag, $b64u_aad) = _encode_jwe(%args);
     if ($ser eq 'compact') { # https://tools.ietf.org/html/rfc7516#section-7.1
@@ -1119,7 +1171,9 @@ sub decode_jwt {
   if (!$args{token}) {
     croak "JWT: missing token";
   }
+  croak "JWS: use 'detached_payload' to decode a detached payload" if $args{detached};
   my $token_re = $args{tolerate_padding} ? $TOKEN_RE_PADDING : $TOKEN_RE_STRICT;
+  $token_re = $JWS_UNENCODED_RE if $args{unencoded_payload};
   if ($args{token} =~ $token_re) {
     if (defined($5) && length($5) > 0) {
         # JWE token (5 segments)
@@ -1127,16 +1181,35 @@ sub decode_jwt {
     }
     else {
         # JWS token (3 segments)
-        ($header, $payload) = _decode_jws($1, $2, $3, {}, %args);
+        my ($protected, $part, $sig) = ($1, $2, $3);
+        croak "JWS: detached_payload requires an empty payload segment"
+          if exists $args{detached_payload} && $args{token} !~ /\A[^.]+\.\./;
+        if ($args{unencoded_payload} && !$args{tolerate_padding}) {
+          $protected =~ s/=+\z//;
+          $sig =~ s/=+\z//;
+        }
+        ($header, $payload) = _decode_jws($protected, $part, $sig, {}, %args);
     }
   }
   elsif ($args{token} =~ /^\s*\{.*?\}\s*$/s) {
     my $hash = decode_json($args{token});
-    if (defined $hash->{payload}) {
+    if (exists $hash->{payload} || exists $hash->{signature}) {
       # Flattened JWS JSON Serialization
       _prepare_flattened_headers('JWS', $hash, 'header');
       croak "JWS: invalid 'signature'" if !$args{ignore_signature} && (!defined $hash->{signature} || ref $hash->{signature});
-      ($header, $payload) = _decode_jws($hash->{protected}, $hash->{payload}, $hash->{signature}, $hash->{header}, %args);
+      my $part = $hash->{payload};
+      if (exists $hash->{payload}) {
+        croak "JWS: detached_payload conflicts with inline payload" if exists $args{detached_payload};
+        croak "JWS: invalid 'payload'" unless _is_json_string($part);
+        if ($args{unencoded_payload}) {
+          _check_jws_text($part);
+          utf8::encode($part);
+        }
+      }
+      elsif (!exists $args{detached_payload}) {
+        croak "JWS: missing detached_payload";
+      }
+      ($header, $payload) = _decode_jws($hash->{protected}, $part, $hash->{signature}, $hash->{header}, %args);
     }
     elsif (defined $hash->{ciphertext}) {
       # Flattened JWE JSON Serialization
@@ -1198,10 +1271,12 @@ For flattened JWS and JWE, each header parameter name may appear in only one
 of C<protected>, C<header> or (for JWE) C<unprotected>. Both C<encode_jwt>
 and C<decode_jwt> reject duplicate names even when the values are identical.
 
-Crypt::JWT requires base64url-encoded JWS payloads, as specified for JWTs in
+JWTs require base64url-encoded payloads as specified in
 L<RFC 7797 section 7|https://www.rfc-editor.org/rfc/rfc7797.html#section-7>.
-Both C<encode_jwt> and C<decode_jwt> reject C<b64=false> and unsupported critical JWS headers.
-For JWS, the only supported C<crit> value is C<["b64"]> with C<b64=true>. Both header parameters must be protected.
+For standalone JWS, C<encode_jwt> and C<decode_jwt> also support detached
+and unencoded payloads. Both functions reject C<b64=false> by default.
+The only supported JWS critical extension is C<b64>. Both C<b64> and
+C<crit> must be protected.
 
 For JWE, both functions reject C<crit> because Crypt::JWT supports no critical
 JWE extensions. The C<zip> parameter must be in the protected header.
@@ -1576,6 +1651,27 @@ Example:
   my $payload = decode_jwt(token=>$t, key=>$k, accepted_enc=>['A192GCM','A256GCM']);
   my $payload = decode_jwt(token=>$t, key=>$k, accepted_enc=>qr/^A(128|192|256)GCM$/);
 
+=item detached_payload
+
+B<Since: 0.040> Supply the exact external payload octets for a detached JWS
+(L<RFC 7515 Appendix F|https://www.rfc-editor.org/rfc/rfc7515.html#appendix-F>).
+Pass the original bytes even when the signature uses base64url encoding.
+The compact middle segment must be empty. A flattened JWS must omit
+C<payload> entirely. An empty external string is valid.
+
+ my $bytes = decode_jwt(token => $jws, key => $key, accepted_alg => 'HS256',
+                        detached_payload => $content);
+
+=item unencoded_payload
+
+B<Since: 0.040> Set to C<1> to require a standalone JWS with protected
+C<b64=false> and C<crit=["b64"]>. The default rejects this encoding.
+Use the same setting as the signer, independently of whether the payload
+is detached. Do not enable this option for JWTs.
+
+ my $bytes = decode_jwt(token => $jws, key => $key, accepted_alg => 'HS256',
+                        unencoded_payload => 1, detached_payload => $content);
+
 =item decode_payload
 
 C<0> - do not decode payload, return it as a raw string (octets).
@@ -1583,6 +1679,8 @@ C<0> - do not decode payload, return it as a raw string (octets).
 C<1> - decode payload from JSON string, return it as perl hash ref (or array ref) - decode_json failure means fatal error (croak).
 
 C<undef> (default) - if possible decode payload from JSON string, if decode_json fails return payload as a raw string (octets).
+With C<detached_payload> or C<unencoded_payload =E<gt> 1>, the default is
+to return octets. Set C<decode_payload =E<gt> 1> to parse JSON explicitly.
 
 =item decode_header
 
@@ -1762,6 +1860,31 @@ payloads are passed through verbatim.
  my $token = encode_jwt(payload=>"any raw data",  key=>$k, alg=>'HS256');
  my $token = encode_jwt(payload=>{a=>1, b=>2},    key=>$k, alg=>'HS256');
  my $token = encode_jwt(payload=>[11,22,33,44],   key=>$k, alg=>'HS256');
+
+=item detached
+
+B<Since: 0.040> Set to C<1> to sign the full JWS payload and omit it from the
+result. Compact serialization produces C<header..signature>. Flattened JSON
+omits the C<payload> member. The signing input still uses base64url by default.
+Send the exact payload bytes separately, after any serialization or compression.
+
+ my $jws = encode_jwt(alg => 'HS256', key => $key, payload => $content,
+                      detached => 1);
+
+=item unencoded_payload
+
+B<Since: 0.040> Set to C<1> for a standalone JWS that signs the payload
+octets directly (L<RFC 7797|https://www.rfc-editor.org/rfc/rfc7797.html>).
+This adds C<b64=false> and C<crit=["b64"]> to the protected header.
+JWTs cannot use this option.
+
+An inline compact payload may contain printable ASCII, including spaces,
+except for a period. An inline flattened payload must be valid UTF-8
+representing assigned Unicode characters. Use C<detached =E<gt> 1> for
+arbitrary bytes, including binary data and periods.
+
+ my $jws = encode_jwt(alg => 'HS256', key => $key, payload => $content,
+                      unencoded_payload => 1, detached => 1);
 
 =item alg
 
