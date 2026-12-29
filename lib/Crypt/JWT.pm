@@ -108,6 +108,11 @@ sub _prepare_eddsa_key {
   }
   croak "JWT: invalid $name key" unless ref($key) =~ /^(HASH|SCALAR|ARRAY)$/;
   my @args = ref($key) eq 'ARRAY' ? @$key : ($key);
+  # RFC 8037 section 3.1: an OKP JWK identifies the EdDSA variant by crv.
+  if (ref($args[0]) eq 'HASH' && ($args[0]{kty} || '') eq 'OKP') {
+    @curves = grep { $_ eq ($args[0]{crv} || '') } @curves;
+    croak "JWT: invalid $alg key" unless @curves;
+  }
   my $err;
   for my $crv (@curves) {
     my $pk = eval { "Crypt::PK::$crv"->new(@args) };
@@ -258,12 +263,15 @@ sub _jwk_from_header {
 
   return $jwk if $jwk->{kty} eq 'RSA' && $alg =~ /\A(?:RS|PS)(?:256|384|512)\z/;
   return $jwk if $jwk->{kty} eq 'EC'  && $alg =~ /\AES(?:256|256K|384|512)\z/;
-  if ($jwk->{kty} eq 'OKP' && ($alg eq 'Ed25519' || $alg eq 'EdDSA')) {
-    # The 32-byte Ed25519 public key is encoded as 43 unpadded base64url characters.
+  if ($jwk->{kty} eq 'OKP' && $alg =~ /\A(?:Ed25519|Ed448|EdDSA)\z/) {
+    my $crv = $jwk->{crv} || '';
+    croak "JWS: invalid curve in jwk header for alg '$alg'"
+      unless ($crv eq 'Ed25519' || $crv eq 'Ed448') && ($alg eq 'EdDSA' || $alg eq $crv);
+    # Unpadded base64url lengths for 32-byte Ed25519 and 57-byte Ed448 public keys.
+    my $len = $crv eq 'Ed448' ? 76 : 43;
     my $x = $jwk->{x};
-    croak "JWS: invalid Ed25519 public key in jwk header"
-      unless ($jwk->{crv} || '') eq 'Ed25519' && defined $x && !ref($x)
-          && $x =~ /\A[A-Za-z0-9_-]{43}\z/ && encode_b64u(decode_b64u($x)) eq $x;
+    croak "JWS: invalid $crv public key in jwk header"
+      unless _is_json_string($x) && $x =~ /\A[A-Za-z0-9_-]{$len}\z/ && encode_b64u(decode_b64u($x)) eq $x;
     return $jwk;
   }
   croak "JWS: unsupported jwk header for alg '$alg'";
@@ -1558,9 +1566,10 @@ C<1> - use C<jwk> header value for validating JWS signature if neither C<key> no
 
 C<0> (default) - ignore C<jwk> header value when validating JWS signature
 
-The protected C<jwk> header must contain an RSA, ECDSA or Ed25519 public key.
-B<Since: 0.040> an Ed25519 JWK (C<kty=OKP>, C<crv=Ed25519>) can verify
-both C<Ed25519> and C<EdDSA> signatures.
+The protected C<jwk> header must contain an RSA, ECDSA, Ed25519 or Ed448 public key.
+B<Since: 0.040> an embedded C<OKP> key can verify C<Ed25519> or C<Ed448>
+signatures when C<crv> matches the algorithm. For C<EdDSA>, C<crv> selects
+either Ed25519 or Ed448.
 
 The sender supplies the embedded key. Verify that the key belongs to the
 expected signer before trusting the claims (L<RFC 7515 section 10.3|https://www.rfc-editor.org/rfc/rfc7515.html#section-10.3>).

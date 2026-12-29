@@ -22,7 +22,7 @@ Changes for Crypt-JWT distribution
         - add detached and detached_payload for compact and flattened JWS (RFC 7515 Appendix F).
         - add RSA-OAEP-384 and RSA-OAEP-512 support for JWE.
         - fix: encode_jwt and decode_jwt reject overlapping header names in flattened JWS and JWE.
-        - key_from_jwk_header accepts Ed25519 public keys for Ed25519 and EdDSA signatures.
+        - key_from_jwk_header accepts Ed25519 and Ed448 public keys for Ed25519, Ed448 and EdDSA signatures.
         - fix: encode_jwt rejects unsupported JWE enc values before generating or wrapping the content encryption key.
         - fix: encode_jwt and decode_jwt reject unsupported critical JWE headers (RFC 7516 section 4.1.13).
         - fix: encode_jwt rejects an unprotected JWE zip parameter (RFC 7516 section 4.1.3).
