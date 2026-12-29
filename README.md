@@ -24,6 +24,11 @@ The module implements all algorithms defined in [https://tools.ietf.org/html/rfc
 
 This module supports **Compact JWS/JWE** and **Flattened JWS/JWE JSON** serialization. General (multi-recipient) JSON serialization is not supported.
 
+Crypt::JWT requires base64url-encoded JWS payloads, as specified for JWTs in
+[RFC 7797 section 7](https://www.rfc-editor.org/rfc/rfc7797.html#section-7).
+Both `encode_jwt` and `decode_jwt` reject `b64=false` and unsupported critical JWS headers.
+The only supported `crit` value is `["b64"]` with `b64=true`. Both header parameters must be protected.
+
 # EXPORT
 
 Nothing is exported by default.
@@ -127,6 +132,8 @@ Named arguments:
                             a reference to SCALAR string with PEM or DER or JSON/JWK data,
                             an instance of Crypt::PK::RSA or Crypt::OpenSSL::RSA
         RSA-OAEP-256        private RSA key, see RSA-OAEP
+        RSA-OAEP-384        private RSA key, see RSA-OAEP
+        RSA-OAEP-512        private RSA key, see RSA-OAEP
         RSA1_5              private RSA key, see RSA-OAEP
         ECDH-ES             private ECC or X25519 key, perl HASH ref with JWK key structure,
                             a reference to SCALAR string with PEM or DER or JSON/JWK data,
@@ -541,6 +548,8 @@ Named arguments:
         PBES2-HS512+A256KW
         RSA-OAEP
         RSA-OAEP-256
+        RSA-OAEP-384
+        RSA-OAEP-512
         RSA1_5
         ECDH-ES+A128KW
         ECDH-ES+A192KW
@@ -626,6 +635,8 @@ Named arguments:
                             a reference to SCALAR string with PEM or DER or JSON/JWK data,
                             an instance of Crypt::PK::RSA or Crypt::OpenSSL::RSA
         RSA-OAEP-256        public RSA key, see RSA-OAEP
+        RSA-OAEP-384        public RSA key, see RSA-OAEP
+        RSA-OAEP-512        public RSA key, see RSA-OAEP
         RSA1_5              public RSA key, see RSA-OAEP
         ECDH-ES             public ECC or X25519 key, perl HASH ref with JWK key structure,
                             a reference to SCALAR string with PEM or DER or JSON/JWK data,
@@ -753,7 +764,7 @@ program startup (typically in a `BEGIN` block) before any
 - `$Crypt::JWT::MIN_RSA_BITS` (default `2048`)
 
     Minimum RSA modulus size (bits). Applies to all RSA-based algorithms
-    (RS256/384/512, PS256/384/512, RSA-OAEP, RSA-OAEP-256, RSA1\_5).
+    (RS256/384/512, PS256/384/512, RSA-OAEP, RSA-OAEP-256/384/512, RSA1\_5).
     **Since: 0.038**
 
 ## Key-strength minimums
@@ -782,7 +793,7 @@ or verify with a shorter key are rejected with a croak.
 
 - **RSA modulus size:** minimum **2048 bits** (overridable via
 `$Crypt::JWT::MIN_RSA_BITS`). Applies to RS256/384/512, PS256/384/512,
-RSA-OAEP, RSA-OAEP-256, and RSA1\_5 - both signing/encryption and
+RSA-OAEP, RSA-OAEP-256/384/512, and RSA1\_5 - both signing/encryption and
 verification/decryption. RSA keys with smaller moduli are rejected. This
 matches RFC 7518 section 3.3: "A key of size 2048 bits or larger MUST be
 used with these algorithms".

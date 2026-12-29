@@ -234,29 +234,27 @@ sub pbes2_key_unwrap {
 # https://tools.ietf.org/html/rfc7518#section-4.2
 # https://tools.ietf.org/html/rfc7518#section-4.3
 
+my %RSA_PARAMS = (
+  'RSA1_5'       => ['v1.5', undef],
+  'RSA-OAEP'     => ['oaep', 'SHA1'],
+  'RSA-OAEP-256' => ['oaep', 'SHA256'],
+  'RSA-OAEP-384' => ['oaep', 'SHA384'],
+  'RSA-OAEP-512' => ['oaep', 'SHA512'],
+);
+
 sub rsa_key_wrap {
   my ($kek_public, $pt_data, $alg) = @_;
   croak "rsa_key_wrap: no Crypt::PK::RSA" unless ref $kek_public eq 'Crypt::PK::RSA';
-  my ($padding, $hash_name);
-  if    ($alg eq 'RSA-OAEP')     { ($padding, $hash_name) = ('oaep', 'SHA1') }
-  elsif ($alg eq 'RSA-OAEP-256') { ($padding, $hash_name) = ('oaep', 'SHA256') }
-  elsif ($alg eq 'RSA1_5')       { $padding = 'v1.5' }
-  croak "rsa_key_wrap: invalid algorithm '$alg'" unless $padding;
-  my $ct_data = $kek_public->encrypt($pt_data, $padding, $hash_name);
-  return $ct_data;
+  my $params = $RSA_PARAMS{$alg} or croak "rsa_key_wrap: invalid algorithm '$alg'";
+  return $kek_public->encrypt($pt_data, @$params);
 }
 
 sub rsa_key_unwrap {
   my ($kek_private, $ct_data, $alg) = @_;
   croak "rsa_key_unwrap: no Crypt::PK::RSA" unless ref $kek_private eq 'Crypt::PK::RSA';
   croak "rsa_key_unwrap: no private key" unless $kek_private->is_private;
-  my ($padding, $hash_name);
-  if    ($alg eq 'RSA-OAEP')     { ($padding, $hash_name) = ('oaep', 'SHA1') }
-  elsif ($alg eq 'RSA-OAEP-256') { ($padding, $hash_name) = ('oaep', 'SHA256') }
-  elsif ($alg eq 'RSA1_5')       { $padding = 'v1.5' }
-  croak "rsa_key_unwrap: invalid algorithm '$alg'" unless $padding;
-  my $pt_data = $kek_private->decrypt($ct_data, $padding, $hash_name);
-  return $pt_data;
+  my $params = $RSA_PARAMS{$alg} or croak "rsa_key_unwrap: invalid algorithm '$alg'";
+  return $kek_private->decrypt($ct_data, @$params);
 }
 
 # ConcatKDF - http://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-56Ar2.pdf
@@ -359,7 +357,7 @@ sub ecdhaes_key_unwrap {
 
 =head1 NAME
 
-Crypt::KeyWrap - Key management/wrapping algorithms defined in RFC7518 (JWA)
+Crypt::KeyWrap - Key management and wrapping algorithms for JWE
 
 =head1 SYNOPSIS
 
@@ -377,7 +375,8 @@ Crypt::KeyWrap - Key management/wrapping algorithms defined in RFC7518 (JWA)
 
 =head1 DESCRIPTION
 
-Implements key management algorithms defined in L<https://tools.ietf.org/html/rfc7518>.
+Implements key management algorithms from L<RFC 7518|https://tools.ietf.org/html/rfc7518>
+and the L<IANA JOSE registry|https://www.iana.org/assignments/jose/jose.xhtml>.
 
 These functions are the low-level primitives that L<Crypt::JWT> dispatches
 to when handling JWE C<alg> values. If you are building or consuming JWE
@@ -386,7 +385,7 @@ handling, and serialization on top of these wrappers.
 
 BEWARE: experimental, interface of this module might change!
 
-Supported algorithms (all defined in RFC7518):
+Supported algorithms:
 
  A128KW                 see: aes_key_wrap() + aes_key_unwrap()
  A192KW                 see: aes_key_wrap() + aes_key_unwrap()
@@ -399,6 +398,8 @@ Supported algorithms (all defined in RFC7518):
  PBES2-HS512+A256KW     see: pbes2_key_wrap() + pbes2_key_unwrap()
  RSA-OAEP               see: rsa_key_wrap() + rsa_key_unwrap()
  RSA-OAEP-256           see: rsa_key_wrap() + rsa_key_unwrap()
+ RSA-OAEP-384           see: rsa_key_wrap() + rsa_key_unwrap()
+ RSA-OAEP-512           see: rsa_key_wrap() + rsa_key_unwrap()
  RSA1_5                 see: rsa_key_wrap() + rsa_key_unwrap()
  ECDH-ES+A128KW         see: ecdhaes_key_wrap() + ecdhaes_key_unwrap()
  ECDH-ES+A192KW         see: ecdhaes_key_wrap() + ecdhaes_key_unwrap()
@@ -559,6 +560,8 @@ RSA key wrap algorithm. Implements C<RSA1_5>, C<RSA-OAEP>, and
 C<RSA-OAEP-256> from RFC 7518 sections 4.2 and 4.3
 (L<https://tools.ietf.org/html/rfc7518#section-4.2>,
 L<https://tools.ietf.org/html/rfc7518#section-4.3>).
+Also supports C<RSA-OAEP-384> and C<RSA-OAEP-512>, which use SHA-384
+and SHA-512 respectively for both OAEP and MGF1.
 
    $enc_cek = rsa_key_wrap($kek, $cek, $alg);
 
@@ -571,8 +574,7 @@ Values C<$enc_cek> and C<$cek> are binary octets.
 
 =head2 rsa_key_unwrap
 
-RSA key unwrap algorithm. Inverse of L</rsa_key_wrap>; implements
-C<RSA1_5>, C<RSA-OAEP>, and C<RSA-OAEP-256> from RFC 7518 sections 4.2 and 4.3.
+RSA key unwrap algorithm. Supports the same algorithms as L</rsa_key_wrap>.
 
    $cek = rsa_key_unwrap($kek, $enc_cek, $alg);
 

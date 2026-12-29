@@ -145,14 +145,62 @@ my $no_kid = encode_jwt(alg => 'HS256', key => $key, payload => 'test');
 eval { decode_jwt(token => $no_kid, kid_keys => $jwks) };
 like($@, qr/kid_keys lookup failed/, 'missing kid remains distinct from an empty kid');
 
+my $hs = $key x 2;
+my $raw_jws = {
+  protected => 'eyJhbGciOiJIUzI1NiIsImI2NCI6ZmFsc2UsImNyaXQiOlsiYjY0Il19',
+  payload => 'signed text', signature => 'mhEkDxXbZ5hcinX--JtLYi_zrkNjqs6RBBgploh9T8Y',
+};
+# jose 6.3.1 signed the literal bytes with b64=false. Neither payload may
+# be passed through a base64url decoder, even when it uses that alphabet.
+my $raw_compact = "$raw_jws->{protected}.signed-text.QeIdrIyu883HhWEoQgXdkLK5fgn8dwR8qLUguy1RDrs";
+for my $case (['flattened', encode_json($raw_jws)], ['compact', $raw_compact]) {
+  my ($ser, $token) = @$case;
+  for my $ignore (0, 1) {
+    eval { decode_jwt(token => $token, key => $hs, decode_payload => 0, ignore_signature => $ignore) };
+    like($@, qr/JWS: .*b64/, "$ser rejects unencoded payload, ignore_signature=$ignore");
+  }
+  my %opts = (alg => 'HS256', key => $hs, payload => 'signed text', serialization => $ser);
+  eval { encode_jwt(%opts, extra_headers => {b64 => JSON::false, crit => ['b64']}) };
+  like($@, qr/JWS: .*b64/, "$ser cannot sign with b64=false");
+  my $encoded = encode_jwt(%opts, extra_headers => {b64 => JSON::true, crit => ['b64']});
+  check_payload("$ser explicit b64=true", 'signed text', token => $encoded, key => $hs);
+}
+
+for my $case (
+  [{b64 => JSON::false}, qr/b64/],
+  [{b64 => 'false'}, qr/b64/],
+  [{b64 => 1}, qr/b64/],
+  [{crit => 'b64'}, qr/crit/],
+  [{crit => []}, qr/crit/],
+  [{crit => ['b64']}, qr/crit/],
+  [{crit => ['b64', 'b64'], b64 => JSON::true}, qr/crit/],
+  [{crit => ['other'], other => 1}, qr/crit/],
+  [{crit => ['b64', 'other'], b64 => JSON::true, other => 1}, qr/crit/],
+) {
+  my ($header, $error) = @$case;
+  eval { encode_jwt(alg => 'HS256', key => $hs, payload => 'test', extra_headers => $header) };
+  like($@, $error, 'reject JWS header on encode ' . encode_json($header));
+  my $protected = encode_b64u(encode_json({alg => 'HS256', %$header}));
+  eval { decode_jwt(token => "$protected.dGVzdA.", ignore_signature => 1) };
+  like($@, $error, 'reject JWS header on decode ' . encode_json($header));
+}
+
 # Flattened tokens from JavaScript jose 6.3.1. The JWS signing input starts
 # with a dot when the protected header is absent.
-my $hs = $key x 2;
 my $jws = {
   header => {alg => 'HS256'}, payload => 'dGVzdA',
   signature => 'y64aOv4Y8poKCy_SA9LTrkSNh-5Qe-K7povufp1Wzoo',
 };
 check_payload('JWS without protected', 'test', token => encode_json($jws), key => $hs, accepted_alg => 'HS256');
+for my $header ({b64 => JSON::false}, {crit => ['b64']}) {
+  my ($name) = keys %$header;
+  my $token = encode_json({%$jws, header => {alg => 'HS256', %$header}});
+  eval { decode_jwt(token => $token, key => $hs) };
+  like($@, qr/JWS: .*'$name' must be protected/, "reject unprotected $name on decode");
+  eval { encode_jwt(alg => 'HS256', key => $hs, payload => 'test', serialization => 'flattened',
+                    unprotected_headers => $header) };
+  like($@, qr/JWS: .*'$name' must be protected/, "reject unprotected $name on encode");
+}
 my $empty_jws = { %$jws, payload => '', signature => '-nTxRXrHfi0ThFhqBwriZjTVtV4rt_7KcBctlyco3do' };
 check_payload('JWS without protected and with empty payload', '', token => encode_json($empty_jws), key => $hs);
 

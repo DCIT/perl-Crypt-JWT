@@ -27,7 +27,7 @@ use Crypt::PK::RSA;
   my $unw = rsa_key_unwrap($key, $wcek, 'RSA1_5');
   is(unpack("H*", $unw), unpack("H*", $cek), "rsa_key_unwrap");
 
-  for my $alg (qw/RSA1_5 RSA-OAEP-256 RSA-OAEP/) {
+  for my $alg (qw/RSA1_5 RSA-OAEP RSA-OAEP-256 RSA-OAEP-384 RSA-OAEP-512/) {
     my $w = rsa_key_wrap($key, $cek, $alg);
     my $u = rsa_key_unwrap($key, $w, $alg);
     is(unpack("H*", $u), unpack("H*", $cek), "rsa_key_(un)wrap $alg");

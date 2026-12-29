@@ -36,6 +36,8 @@ our $MAX_INFLATED_SIZE  = 10 * 1024 * 1024;  # max accepted size of payload afte
 our $MIN_HMAC_KEY_LEN   = 4;                 # minimum HMAC key length (bytes) for HS256/HS384/HS512
 our $MIN_RSA_BITS       = 2048;              # minimum RSA modulus size (bits) for RS*/PS*/RSA-OAEP*/RSA1_5
 
+my $RSA_JWE_ALG = qr/RSA(?:1_5|-OAEP(?:-256|-384|-512)?)/;
+
 # Compact JWE can have empty ciphertext (fourth segment). Reject padding alone.
 my $TOKEN_RE_STRICT  = qr/^([a-zA-Z0-9_-]+)=*\.([a-zA-Z0-9_-]*)=*\.([a-zA-Z0-9_-]*)=*(?:\.(?!=)([a-zA-Z0-9_-]*)=*\.([a-zA-Z0-9_-]+)=*)?$/;
 my $TOKEN_RE_PADDING = qr/^([a-zA-Z0-9_-]+=*)\.([a-zA-Z0-9_-]*=*)\.([a-zA-Z0-9_-]*=*)(?:\.(?!=)([a-zA-Z0-9_-]*=*)\.([a-zA-Z0-9_-]+=*))?$/;
@@ -600,7 +602,7 @@ sub _encrypt_jwe_cek {
     $hdr->{p2c} = $iter;
     return ($cek, $ecek);
   }
-  elsif ($alg =~ /^RSA(-OAEP|-OAEP-256|1_5)$/) {
+  elsif ($alg =~ /\A$RSA_JWE_ALG\z/) {
     $key = _prepare_rsa_key($key);
     $ecek = rsa_key_wrap($key, $cek, $alg);
     return ($cek, $ecek);
@@ -647,7 +649,7 @@ sub _decrypt_jwe_cek {
     croak "JWE: invalid p2c" unless looks_like_number($p2c) && $p2c >= 1 && $p2c <= $MAX_PBES2_ITER;
     return pbes2_key_unwrap(_prepare_oct_key($key), $ecek, $alg, decode_b64u($hdr->{p2s}), $p2c);
   }
-  elsif ($alg =~ /^RSA(-OAEP|-OAEP-256|1_5)$/) {
+  elsif ($alg =~ /\A$RSA_JWE_ALG\z/) {
     $key = _prepare_rsa_key($key);
     return rsa_key_unwrap($key, $ecek, $alg) if $alg ne 'RSA1_5';
     # RFC 7516 sec 11.5: on any RSA1_5 failure go on with a random CEK (no padding oracle)
@@ -902,6 +904,25 @@ sub _verify_jws {
   return 0;
 }
 
+sub _check_jws_headers {
+  my ($protected, $unprotected) = @_;
+  for my $name (qw(b64 crit)) {
+    croak "JWS: '$name' must be protected" if ref($unprotected) eq 'HASH' && exists $unprotected->{$name};
+  }
+  # RFC 7797 section 7 requires JWTs to use base64url-encoded payloads.
+  if (exists $protected->{b64}) {
+    croak "JWS: 'b64' must be a JSON boolean" unless JSON::is_bool($protected->{b64});
+    croak "JWS: unencoded payloads (b64=false) are not supported" unless $protected->{b64};
+  }
+  # RFC 7515 section 4.1.11: b64 is the only critical extension we understand.
+  if (exists $protected->{crit}) {
+    my $crit = $protected->{crit};
+    croak "JWS: invalid or unsupported 'crit' header"
+      unless ref($crit) eq 'ARRAY' && @$crit == 1 && defined $crit->[0]
+          && $crit->[0] eq 'b64' && exists $protected->{b64};
+  }
+}
+
 sub _encode_jws {
   my %args = @_;
   my $payload = $args{payload};
@@ -909,6 +930,7 @@ sub _encode_jws {
   my $header  = $args{extra_headers} ? \%{$args{extra_headers}} : {};
   croak "JWS: missing 'payload'" if !defined $payload;
   croak "JWS: alg 'none' not allowed" if $alg eq 'none' && !$args{allow_none};
+  _check_jws_headers($header, $args{unprotected_headers});
   # add claims to payload
   _add_claims($payload, %args) if ref $payload eq 'HASH';
   # serialize payload
@@ -934,6 +956,7 @@ sub _decode_jws {
   my ($b64u_header, $b64u_payload, $b64u_sig, $unprotected_header, %args) = @_;
   my $protected = _b64u_to_hash($b64u_header);
   croak "JWS: invalid header part" unless $protected;
+  _check_jws_headers($protected, $unprotected_header);
   # RFC 7515 section 7.2.1: alg and kid can come from either header.
   # Only the protected header may supply an embedded key or enable compression.
   my $header = { %$unprotected_header, %$protected };
@@ -1006,7 +1029,7 @@ sub encode_jwt {
       croak "JWT: unsupported JWS serialization '$ser'";
     }
   }
-  elsif ($args{alg} =~ /^(dir|A(128|192|256)KW|A(128|192|256)GCMKW|PBES2-(HS256\+A128KW|HS384\+A192KW|HS512\+A256KW)|RSA-OAEP|RSA-OAEP-256|RSA1_5|ECDH-ES\+A(128|192|256)KW|ECDH-ES)$/) {
+  elsif ($args{alg} =~ /^(dir|A(128|192|256)KW|A(128|192|256)GCMKW|PBES2-(HS256\+A128KW|HS384\+A192KW|HS512\+A256KW)|$RSA_JWE_ALG|ECDH-ES\+A(128|192|256)KW|ECDH-ES)$/) {
     ### JWE
     my $shared = $args{shared_unprotected_headers};
     my ($b64u_header, $b64u_ecek, $b64u_iv, $b64u_ct, $b64u_tag, $b64u_aad) = _encode_jwe(%args);
@@ -1121,6 +1144,11 @@ but also B<JSON Web Encryption (JWE)> - L<https://tools.ietf.org/html/rfc7516>.
 The module implements all algorithms defined in L<https://tools.ietf.org/html/rfc7518> - B<JSON Web Algorithms (JWA)>.
 
 This module supports B<Compact JWS/JWE> and B<Flattened JWS/JWE JSON> serialization. General (multi-recipient) JSON serialization is not supported.
+
+Crypt::JWT requires base64url-encoded JWS payloads, as specified for JWTs in
+L<RFC 7797 section 7|https://www.rfc-editor.org/rfc/rfc7797.html#section-7>.
+Both C<encode_jwt> and C<decode_jwt> reject C<b64=false> and unsupported critical JWS headers.
+The only supported C<crit> value is C<["b64"]> with C<b64=true>. Both header parameters must be protected.
 
 =head1 EXPORT
 
@@ -1242,6 +1270,8 @@ Overview of supported keys:
                      a reference to SCALAR string with PEM or DER or JSON/JWK data,
                      an instance of Crypt::PK::RSA or Crypt::OpenSSL::RSA
  RSA-OAEP-256        private RSA key, see RSA-OAEP
+ RSA-OAEP-384        private RSA key, see RSA-OAEP
+ RSA-OAEP-512        private RSA key, see RSA-OAEP
  RSA1_5              private RSA key, see RSA-OAEP
  ECDH-ES             private ECC or X25519 key, perl HASH ref with JWK key structure,
                      a reference to SCALAR string with PEM or DER or JSON/JWK data,
@@ -1690,6 +1720,8 @@ Supported JWE 'alg' algorithms:
  PBES2-HS512+A256KW
  RSA-OAEP
  RSA-OAEP-256
+ RSA-OAEP-384
+ RSA-OAEP-512
  RSA1_5
  ECDH-ES+A128KW
  ECDH-ES+A192KW
@@ -1775,6 +1807,8 @@ A key used for token encryption (JWE) or token signing (JWS). The value depends 
                      a reference to SCALAR string with PEM or DER or JSON/JWK data,
                      an instance of Crypt::PK::RSA or Crypt::OpenSSL::RSA
  RSA-OAEP-256        public RSA key, see RSA-OAEP
+ RSA-OAEP-384        public RSA key, see RSA-OAEP
+ RSA-OAEP-512        public RSA key, see RSA-OAEP
  RSA1_5              public RSA key, see RSA-OAEP
  ECDH-ES             public ECC or X25519 key, perl HASH ref with JWK key structure,
                      a reference to SCALAR string with PEM or DER or JSON/JWK data,
@@ -1906,7 +1940,7 @@ B<Since: 0.038>
 =item C<$Crypt::JWT::MIN_RSA_BITS> (default C<2048>)
 
 Minimum RSA modulus size (bits). Applies to all RSA-based algorithms
-(RS256/384/512, PS256/384/512, RSA-OAEP, RSA-OAEP-256, RSA1_5).
+(RS256/384/512, PS256/384/512, RSA-OAEP, RSA-OAEP-256/384/512, RSA1_5).
 B<Since: 0.038>
 
 =back
@@ -1943,7 +1977,7 @@ losing real security.
 
 B<RSA modulus size:> minimum B<2048 bits> (overridable via
 C<$Crypt::JWT::MIN_RSA_BITS>). Applies to RS256/384/512, PS256/384/512,
-RSA-OAEP, RSA-OAEP-256, and RSA1_5 - both signing/encryption and
+RSA-OAEP, RSA-OAEP-256/384/512, and RSA1_5 - both signing/encryption and
 verification/decryption. RSA keys with smaller moduli are rejected. This
 matches RFC 7518 section 3.3: "A key of size 2048 bits or larger MUST be
 used with these algorithms".

@@ -118,6 +118,8 @@ my %jwealg = (
     'PBES2-HS512+A256KW' => 'any length 123',
     'RSA-OAEP'           => [Crypt::PK::RSA->new(\$rsaPriv), Crypt::PK::RSA->new(\$rsaPub)],
     'RSA-OAEP-256'       => [Crypt::PK::RSA->new(\$rsaPriv), Crypt::PK::RSA->new(\$rsaPub)],
+    'RSA-OAEP-384'       => [Crypt::PK::RSA->new(\$rsaPriv), Crypt::PK::RSA->new(\$rsaPub)],
+    'RSA-OAEP-512'       => [Crypt::PK::RSA->new(\$rsaPriv), Crypt::PK::RSA->new(\$rsaPub)],
     'RSA1_5'             => [Crypt::PK::RSA->new(\$rsaPriv), Crypt::PK::RSA->new(\$rsaPub)],
     'ECDH-ES'            => [Crypt::PK::ECC->new($Ecc256Private), Crypt::PK::ECC->new($Ecc256Public)],
     'ECDH-ES+A128KW'     => [Crypt::PK::ECC->new($Ecc512Private), Crypt::PK::ECC->new($Ecc512Public)],
@@ -147,6 +149,17 @@ for my $alg (sort keys %jwsalg) {
   ok($token, "token: alg=>$alg");
   my $decoded = decode_jwt(key=>$k->[1], token=>$token);
   is($decoded, 'testik', "decoded: alg=>$alg");
+}
+
+# Flattened JWEs from JavaScript jose 6.3.1 check the OAEP and MGF1 hashes
+# independently of our own encryption code.
+for my $case (
+  ['RSA-OAEP-384', '{"ciphertext":"WFJcfLKT","iv":"JtUz_pMtK49ZG-sm","tag":"i3_7UpYxERAypMuCuD9dlA","encrypted_key":"HcSj4gwqiiWU7KP4A99Uo8c-tPZvrK--IUUUJncyfjV2dx2bMIFusO7l5QHflmnEPwUbBWchegnrjnXqqEK7Zv2FCHHKLxzdT9ZMevHwFeEObU0wA80ovmFj7ouKJGauIyKo35H6lIyPXttASo9AVFC8S2YAcEA9kFPoExf7b84oOakMYzUMVeJbNRsx8tgP12FO1nUTROk8Dh1_4k2gtsYhUWPf_jhdZLQ6CLOgsA62F9-9gMMakpRuAqWbOxVvWYI5GBN1-SC0Ur3ZtfDKkK6h6NjXfKfef7KKyIPoqmopv1S7E7618kYqM7XLABcFJfLI3Ogdow_MbqJPPyVNMw","protected":"eyJhbGciOiJSU0EtT0FFUC0zODQiLCJlbmMiOiJBMTI4R0NNIn0"}'],
+  ['RSA-OAEP-512', '{"ciphertext":"ZnxsnvXIhINqhSgDynDDvQ","iv":"8YKOidvEobtXBkLGQRxnLQ","tag":"yWaVtCQFfLwpjqKvb1e0bXCOjVng_DB3nlVAmSOE9sM","encrypted_key":"Ern2_OQ25zG2fWaQxhQeknXlswq1AKAkmFrQcAH8HFlZ47T9ppZ6xmfysOTd7hUQj8zO71NHXMFktOlQLxELzfNbA9klWzqBz3yQzjYxzr7nCV3FEaOwzuyQrexBPG-06GO_CWH1WneuXvfGXaMxn4eqCe9afY-euT7HPtuHQJu9baH_O0uaPKcYXFUEkuxuyIbVwjGVy877dqcOdn0NXuE-CTTxkCPhSo3bUjosu7w3mV-TSO5Hdon5NTr2VadQ0O9qX_SV61NxflE5kABalniIUwEyc_oVwds_UCaI4JDsHPyqz13buPU6eoTqSSx5NsoUREihmbHrXEOMnQy5NQ","protected":"eyJhbGciOiJSU0EtT0FFUC01MTIiLCJlbmMiOiJBMjU2Q0JDLUhTNTEyIn0"}'],
+) {
+  my ($alg, $token) = @$case;
+  my $decoded = eval { decode_jwt(key => $jwealg{$alg}[0], token => $token, accepted_alg => $alg) };
+  is($decoded, 'testik', "jose 6.3.1 flattened $alg") or diag $@;
 }
 
 for my $alg (sort keys %jwealg) {
