@@ -194,6 +194,11 @@ my $jws = {
   signature => 'y64aOv4Y8poKCy_SA9LTrkSNh-5Qe-K7povufp1Wzoo',
 };
 check_payload('JWS without protected', 'test', token => encode_json($jws), key => $hs, accepted_alg => 'HS256');
+my $general_jws = { payload => $jws->{payload}, signatures => [
+  { header => $jws->{header}, signature => $jws->{signature} }
+] };
+check_payload('General JWS without protected', 'test', token => encode_json($general_jws),
+              key => $hs, verify_signatures => 'all', accepted_alg => 'HS256');
 my %detached = %$jws;
 delete $detached{payload};
 check_payload('detached JWS without protected', 'test', token => encode_json(\%detached),
@@ -238,6 +243,12 @@ check_payload('JWE with only header', 'test', token => encode_json($jwe), key =>
 eval { decode_jwt(token => encode_json({%$jwe, unprotected => {alg => 'dir'}}), key => $key) };
 like($@, qr/JWE: duplicate header parameter 'alg'/, 'reject overlapping JWE headers without protected');
 check_payload('JWE with only unprotected and AAD', 'test', token => encode_json($shared_jwe), key => $key);
+check_payload('General JWE without protected and with an empty recipient', 'test',
+              token => encode_json({%$shared_jwe, recipients => [{}]}), key => $key, serialization => 'general');
+my $general_jwe = { %$split_jwe };
+$general_jwe->{recipients} = [{header => delete $general_jwe->{header}, encrypted_key => delete $general_jwe->{encrypted_key}}];
+check_payload('General JWE with split headers and AAD', 'test', token => encode_json($general_jwe),
+              serialization => 'general', kid_keys => $jwks, accepted_alg => 'A128KW', accepted_enc => 'A128CBC-HS256');
 check_payload('JWE with split headers and AAD', 'test', token => encode_json($split_jwe), kid_keys => $jwks,
               accepted_alg => 'A128KW', accepted_enc => 'A128CBC-HS256');
 

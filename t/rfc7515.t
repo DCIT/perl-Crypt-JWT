@@ -1,7 +1,7 @@
 use strict;
 use warnings;
 use Test::More;
-use JSON qw(decode_json);
+use JSON qw(decode_json encode_json);
 
 use Crypt::JWT qw(decode_jwt encode_jwt);
 use Crypt::Misc qw(decode_b64u);
@@ -140,8 +140,6 @@ is(decode_b64u($rfc_payload_b64u), $rfc_payload, "A.1 reference payload bytes ma
 #----------------------------------------------------------------------
 # A.6 Example JWS Using General JWS JSON Serialization
 # The compact form for the second signature is also tested by A.7.
-# The general JSON form is not directly accepted by Crypt::JWT, so we
-# verify the inner per-signature compact tokens here.
 #----------------------------------------------------------------------
 {
   my $jwk_rsa = {
@@ -169,6 +167,22 @@ is(decode_b64u($rfc_payload_b64u), $rfc_payload, "A.1 reference payload bytes ma
                ".DtEhU3ljbEg8L38VWAfUAqOyKAM6-Xx-F4GawxaepmXFCgfTjDxw5djxLa8ISlSApmWQxfKTUJqPP3-Kg6NU1Q";
   my $p_es = decode_jwt(token=>$jws_es, key=>$jwk_ec, verify_exp=>0);
   is($p_es->{iss}, "joe", "A.6 ECDSA-signed JWS verifies");
+
+  # A.6.4 combines the signatures with unprotected key IDs.
+  my @keys = ($jwk_rsa, $jwk_ec);
+  $jwk_rsa->{kid} = '2010-12-29';
+  $jwk_ec->{kid} = 'e9bc097a-ce51-4036-9562-d2ade882db0d';
+  my @signatures;
+  for my $compact ($jws_rs, $jws_es) {
+    my ($protected, undef, $signature) = split /\./, $compact;
+    push @signatures, { protected => $protected, signature => $signature,
+                        header => { kid => $keys[@signatures]{kid} } };
+  }
+  my $token = encode_json({ payload => $payload_b64u, signatures => \@signatures });
+  my ($headers, $data) = decode_jwt(token => $token, kid_keys => { keys => \@keys },
+    verify_signatures => 'all', verify_exp => 0, decode_header => 1);
+  is_deeply([map { $_->{alg} } @$headers], [qw(RS256 ES256)], 'A.6.4 both signatures verified');
+  is($data->{iss}, 'joe', 'A.6.4 shared payload');
 }
 
 #----------------------------------------------------------------------

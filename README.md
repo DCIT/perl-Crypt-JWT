@@ -22,9 +22,13 @@ but also **JSON Web Encryption (JWE)** - [https://tools.ietf.org/html/rfc7516](h
 
 The module implements all algorithms defined in [https://tools.ietf.org/html/rfc7518](https://tools.ietf.org/html/rfc7518) - **JSON Web Algorithms (JWA)**.
 
-This module supports **Compact JWS/JWE** and **Flattened JWS/JWE JSON** serialization. General (multi-recipient) JSON serialization is not supported.
+This module supports compact, flattened JSON and General JSON serialization
+for JWS and JWE. General JSON supports multiple signatures on one payload
+or multiple recipients of one encrypted message. JWTs as defined by
+[RFC 7519 section 3](https://www.rfc-editor.org/rfc/rfc7519.html#section-3)
+use compact serialization.
 
-For flattened JWS and JWE, each header parameter name may appear in only one
+For each JSON signature or recipient, a header parameter name may appear in only one
 of `protected`, `header` or (for JWE) `unprotected`. Both `encode_jwt`
 and `decode_jwt` reject duplicate names even when the values are identical.
 
@@ -65,12 +69,14 @@ Named arguments:
 
 - token
 
-    Mandatory. The serialized JWS or JWE token as a string. Both compact
+    Mandatory. The serialized JWS or JWE token as a string. By default, compact
     (`.`-separated, 3 segments for JWS / 5 for JWE) and flattened JSON
-    serialization are accepted.
+    serializations are accepted. To require General JSON, pass
+    `serialization => 'general'`. To require General JWS specifically,
+    pass ["verify\_signatures"](#verify_signatures). Either option rejects compact and flattened input.
 
-    Flattened JWS and JWE can omit `protected` when the unprotected headers
-    supply the required parameters. A flattened JWS can carry `alg` in `header`
+    JSON JWS and JWE can omit `protected` when the unprotected headers
+    supply the required parameters. A JSON JWS can carry `alg` in `header`
     even when `protected` is present. Use ["accepted\_alg"](#accepted_alg) to restrict the
     algorithms you accept. The JWE `zip` parameter must appear in `protected`.
 
@@ -287,11 +293,46 @@ Named arguments:
     When the token header contains a `kid` item, the corresponding key is looked up in the `kid_keys` list and used for token
     decoding (you do not need to pass the explicit key via the `key` parameter). Add a `kid` header on the encode side via ["extra\_headers"](#extra_headers).
 
-    For flattened JWE, `kid_keys` lookup uses the combined JOSE header. The `kid` and `alg` parameters
+    For JSON JWE, `kid_keys` lookup uses the combined JOSE header. The `kid` and `alg` parameters
     can each appear in `protected`, `header` (per-recipient) or `unprotected` (shared).
 
     **INCOMPATIBLE CHANGE Since: 0.023** When `kid_keys` is specified, decoding croaks if the token header does not contain a `kid` value or
-    if the `kid` was not found in `kid_keys`.
+    if the `kid` was not found in `kid_keys`. In General JSON, lookup applies
+    separately to each signature or recipient. A missing key makes that entry
+    unavailable. The key set itself must still pass all validation checks.
+
+- verify\_signatures
+
+    **Since: 0.040** Require General JWS JSON serialization and choose a verification
+    policy ([RFC 7515 section 5.2](https://www.rfc-editor.org/rfc/rfc7515.html#section-5.2)).
+
+    - `'any'`
+
+        Accept the first signature that verifies with an allowed algorithm, a
+        matching key and the requested header checks. This is the default for
+        General JWS when `serialization => 'general'` is set.
+
+    - `'all'`
+
+        Every supplied signature must verify. Since a signature can be removed
+        without invalidating the others, this does not establish who must sign.
+
+    - Array reference of required key IDs
+
+        Require at least one valid signature for each listed key ID. Supply a
+        nonempty list of unique IDs and a trusted `kid_keys` mapping. Use distinct
+        keys for independent signers. An explicit `key` cannot override this lookup.
+        Other signatures need not verify.
+
+        my ($headers, $payload) = decode_jwt(
+          token => $jws, kid_keys => $trusted_keys, accepted_alg => ['RS256', 'ES256'],
+          verify_signatures => ['alice', 'bob'], decode_header => 1,
+        );
+
+    General JWS checks the structure and header consistency of all entries
+    before applying the policy. `none` never counts as a valid signature and
+    `ignore_signature` is unavailable. Payload decoding and claim checks run
+    once after the signature policy succeeds.
 
 - key\_from\_jwk\_header
 
@@ -367,7 +408,7 @@ Named arguments:
     **Since: 0.040** Supply the exact external payload octets for a detached JWS
     ([RFC 7515 Appendix F](https://www.rfc-editor.org/rfc/rfc7515.html#appendix-F)).
     Pass the original bytes even when the signature uses base64url encoding.
-    The compact middle segment must be empty. A flattened JWS must omit
+    The compact middle segment must be empty. A JSON JWS must omit
     `payload` entirely. An empty external string is valid.
 
         my $bytes = decode_jwt(token => $jws, key => $key, accepted_alg => 'HS256',
@@ -403,6 +444,14 @@ Named arguments:
 
         my $payload            = decode_jwt(token=>$t, key=>$k);
         my ($header, $payload) = decode_jwt(token=>$t, key=>$k, decode_header=>1);
+
+    For General JWS, `any` returns the first successful signature's merged
+    header. `all` and required key IDs return an array reference of verified
+    headers in message order, one per required ID when a list is supplied.
+    For General JWE, the header combines the shared headers with those of the
+    first recipient whose key authenticates and decrypts the message.
+    Unprotected fields, including recipient `kid` values, are hints and do
+    not prove identity.
 
 - verify\_iss
 
@@ -551,9 +600,9 @@ Named arguments:
 
     my $token = encode_jwt(%named_args);
 
-Returns the encoded JWT as a string - either compact serialization (the
-default; three or five `.`-separated segments) or flattened JSON
-serialization (when `serialization => 'flattened'`; a JSON object).
+Returns the serialized token as a string. The default is compact serialization
+with three or five `.`-separated segments. `flattened` and `general`
+produce a JSON object.
 Croaks on bad arguments or unsupported algorithm combinations.
 
 Named arguments:
@@ -571,7 +620,7 @@ Named arguments:
 - detached
 
     **Since: 0.040** Set to `1` to sign the full JWS payload and omit it from the
-    result. Compact serialization produces `header..signature`. Flattened JSON
+    result. Compact serialization produces `header..signature`. JSON serialization
     omits the `payload` member. The signing input still uses base64url by default.
     Send the exact payload bytes separately, after any serialization or compression.
 
@@ -586,7 +635,7 @@ Named arguments:
     JWTs cannot use this option.
 
     An inline compact payload may contain printable ASCII, including spaces,
-    except for a period. An inline flattened payload must be valid UTF-8
+    except for a period. An inline JSON payload must be valid UTF-8
     representing assigned Unicode characters. Use `detached => 1` for
     arbitrary bytes, including binary data and periods.
 
@@ -760,14 +809,56 @@ Named arguments:
 
 - aad
 
-    Additional Authenticated Data is a scalar of arbitrary bytes for flattened JWE.
+    Additional Authenticated Data is a scalar of arbitrary bytes for JSON JWE.
     It is authenticated but not encrypted. `encode_jwt` omits `aad` for an empty string.
 
 - serialization
 
-    Specify serialization method: `compact` (default) for Compact JWS/JWE serialization or `flattened` for Flattened JWS/JWE JSON serialization.
+    Choose `compact` (default), `flattened` or `general`. General JSON requires
+    exactly one of ["signatures"](#signatures) or ["recipients"](#recipients). Specify `alg`, `key` and
+    optional `keypass` inside each entry. Even a single entry produces an array.
 
-    General JSON serialization is not supported yet.
+- signatures
+
+    **Since: 0.040** An array reference of signing configurations for
+    [General JWS JSON serialization](https://www.rfc-editor.org/rfc/rfc7515.html#section-7.2.1).
+    Each signer can supply protected `extra_headers` and `unprotected_headers`.
+    The payload, automatic claims, `zip`, `detached` and `unencoded_payload`
+    are shared. All signatures use the same effective `b64` value.
+
+        my $jws = encode_jwt(
+          serialization => 'general', payload => $data,
+          signatures => [
+            { alg => 'RS256', key => $rsa_private, extra_headers => { kid => 'alice' } },
+            { alg => 'ES256', key => $ec_private,  extra_headers => { kid => 'bob' } },
+          ],
+        );
+
+- recipients
+
+    **Since: 0.040** An array reference of recipient configurations for
+    [General JWE JSON serialization](https://www.rfc-editor.org/rfc/rfc7516.html#section-7.2.1).
+    Each recipient has an independent key and can supply `unprotected_headers`.
+    Specify `enc`, `extra_headers` (protected), `shared_unprotected_headers`,
+    `zip` and `aad` at the top level. The payload is encrypted once.
+    Every recipient can independently recover the same content encryption key.
+
+        my $jwe = encode_jwt(
+          serialization => 'general', payload => $data, enc => 'A256GCM',
+          recipients => [
+            { alg => 'RSA-OAEP-256',   key => $rsa_public, unprotected_headers => { kid => 'alice' } },
+            { alg => 'ECDH-ES+A256KW', key => $ec_public,  unprotected_headers => { kid => 'bob' } },
+          ],
+        );
+        my $data = decode_jwt(
+          serialization => 'general', token => $jwe, key => $ec_private,
+          accepted_alg => 'ECDH-ES+A256KW', accepted_enc => 'A256GCM',
+        );
+
+    `dir` and `ECDH-ES` are supported only for a single recipient.
+    For multiple recipients, use algorithms that wrap or encrypt a common key.
+    Recipient headers and the list of recipients are unprotected. Restrict the
+    allowed algorithms and use trusted keys.
 
 - zip
 
@@ -821,7 +912,13 @@ program startup (typically in a `BEGIN` block) before any
 - `$Crypt::JWT::MAX_PBES2_ITER` (default `3_000_000`)
 
     Maximum accepted PBES2 `p2c` (iteration count) on decode. Caps CPU time
-    spent on PBKDF2 for an attacker-controlled token. **Since: 0.038**
+    spent on PBKDF2 for an attacker-controlled token. For General JWE this
+    limit also applies to the sum of attempted iterations. **Since: 0.038**
+
+- `$Crypt::JWT::MAX_JOSE_ENTRIES` (default `64`)
+
+    Maximum number of signatures or recipients in one General JSON message
+    on encode and decode. **Since: 0.040**
 
 - `$Crypt::JWT::MAX_INFLATED_SIZE` (default `10 * 1024 * 1024`)
 

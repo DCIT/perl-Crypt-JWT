@@ -3,6 +3,7 @@ use warnings;
 use Test::More;
 
 use Crypt::JWT qw(decode_jwt);
+use JSON qw(decode_json encode_json);
 
 # Test vectors from RFC 7516 (JSON Web Encryption) Appendix A.
 # https://www.rfc-editor.org/rfc/rfc7516.txt
@@ -45,6 +46,7 @@ my $plain_pksp = "Live long and prosper.";
 #----------------------------------------------------------------------
 # A.2 Example JWE using RSAES-PKCS1-v1_5 and AES_128_CBC_HMAC_SHA_256
 #----------------------------------------------------------------------
+my ($rsa_key, $rsa_encrypted_key);
 {
   my $jwk = {
     kty => "RSA",
@@ -67,6 +69,8 @@ my $plain_pksp = "Live long and prosper.";
   is($header->{alg}, "RSA1_5",        "A.2 header alg");
   is($header->{enc}, "A128CBC-HS256", "A.2 header enc");
   is($payload, $plain_pksp,           "A.2 plaintext recovered");
+  $rsa_key = $jwk;
+  $rsa_encrypted_key = (split /\./, $jwe)[1];
 }
 
 #----------------------------------------------------------------------
@@ -117,6 +121,19 @@ my $plain_pksp = "Live long and prosper.";
   $jwks->{keys}[0]{alg} = 'A256KW';
   eval { decode_jwt(%args) };
   like($@, qr/JWK 'alg' .* does not match token alg/, 'A.5 enforce JWK alg on per-recipient alg');
+
+  # A.4.7 uses the same content as A.5 and the RSA encrypted key from A.2.
+  my $general = decode_json($flat);
+  $general->{recipients} = [
+    { header => { alg => 'RSA1_5', kid => '2011-04-29' }, encrypted_key => $rsa_encrypted_key },
+    { header => delete $general->{header}, encrypted_key => delete $general->{encrypted_key} },
+  ];
+  for my $pair ([$rsa_key, '2011-04-29'], [$jwk, '7']) {
+    my ($h, $p) = decode_jwt(token => encode_json($general), serialization => 'general',
+                             key => $pair->[0], decode_header => 1);
+    is($h->{kid}, $pair->[1], 'A.4.7 selected recipient');
+    is($p, $plain_pksp, 'A.4.7 plaintext recovered');
+  }
 }
 
 done_testing;
