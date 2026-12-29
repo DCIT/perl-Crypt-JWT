@@ -4,6 +4,7 @@ use Test::More;
 use Crypt::KeyWrap qw(ecdh_key_wrap ecdh_key_unwrap);
 use Crypt::PK::ECC;
 use Crypt::PK::X25519;
+use Crypt::PK::X448;
 use Crypt::Misc qw(decode_b64u);
 
 my $kek_private=Crypt::PK::ECC->new(\'{"kty":"EC","crv":"P-256","x":"BHId3zoDv6pDgOUh8rKdloUZ0YumRTcaVDCppUPoYgk","y":"g3QIDhaWEksYtZ9OWjNHn9a6-i_P9o5_NrdISP0VWDU","d":"KpTnMOHEpskXvuXHFCfiRtGUHUZ9Dq5CCcZQ-19rYs4"}');
@@ -102,15 +103,16 @@ my $kek_private=Crypt::PK::ECC->new(\'{"kty":"EC","crv":"P-256","x":"BHId3zoDv6p
   is(unpack("H*", $k2), unpack("H*", $k1), "wrap+unwrap ECDH-ES");
 }
 
-{
-  my $private = Crypt::PK::X25519->new->generate_key;
-  my $public = Crypt::PK::X25519->new(\$private->export_key_jwk('public'));
+for my $curve (qw(X25519 X448)) {
+  my $class = "Crypt::PK::$curve";
+  my $private = $class->new->generate_key;
+  my $public = $class->new(\$private->export_key_jwk('public'));
   my ($cek, $epk) = ecdh_key_wrap($public, 'A256GCM');
-  is(ecdh_key_unwrap($private, 'A256GCM', $epk), $cek, 'X25519 with epk as JWK string');
-  my $ephemeral = Crypt::PK::X25519->new(\$epk);
-  is(ecdh_key_unwrap($private, 'A256GCM', $ephemeral), $cek, 'X25519 with epk as key object');
+  is(ecdh_key_unwrap($private, 'A256GCM', $epk), $cek, "$curve with epk as JWK string");
+  my $ephemeral = $class->new(\$epk);
+  is(ecdh_key_unwrap($private, 'A256GCM', $ephemeral), $cek, "$curve with epk as key object");
   eval { ecdh_key_unwrap($public, 'A256GCM', $epk) };
-  like($@, qr/ecdh_key_unwrap: no private key/, 'X25519 unwrap requires a private key');
+  like($@, qr/ecdh_key_unwrap: no private key/, "$curve unwrap requires a private key");
 }
 
 done_testing;

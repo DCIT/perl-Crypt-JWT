@@ -28,6 +28,7 @@ Changes for Crypt-JWT distribution
         - fix: encode_jwt rejects an unprotected JWE zip parameter (RFC 7516 section 4.1.3).
         - fix: decode_jwt validates enc before unwrapping the content encryption key for all JWE algorithms.
         - fix: decode_jwt requires a positive integer PBES2 p2c and at least eight decoded bytes in p2s (RFC 7518 section 4.8.1).
+        - add X448 support for ECDH-ES and ECDH-ES+A*KW (RFC 8037 section 3.2).
 
 0.039   2026-12-18
         - fix: RSA1_5 decryption no longer reveals padding errors (RFC 7516 section 11.5)

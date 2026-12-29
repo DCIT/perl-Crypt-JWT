@@ -279,17 +279,23 @@ sub _concat_kdf {
   return substr($data, 0, $key_size);
 }
 
+sub _ecdh_key_class {
+  my ($key, $where) = @_;
+  my $class = ref $key;
+  croak "$where: no Crypt::PK::(ECC|X25519|X448)" unless $class =~ /\ACrypt::PK::(?:ECC|X25519|X448)\z/;
+  return $class;
+}
+
 sub _ecdh_generate_ephemeral {
   my ($key, $where) = @_;
-  return Crypt::PK::ECC->new->generate_key($key->curve2hash) if ref($key) eq 'Crypt::PK::ECC';
-  return Crypt::PK::X25519->new->generate_key if ref($key) eq 'Crypt::PK::X25519';
-  croak "$where: no Crypt::PK::(ECC|X25519)";
+  my $class = _ecdh_key_class($key, $where);
+  return $class->new->generate_key($key->curve2hash) if $class eq 'Crypt::PK::ECC';
+  return $class->new->generate_key;
 }
 
 sub _ecdh_import_ephemeral {
   my ($key, $epk, $where) = @_;
-  my $class = ref $key;
-  croak "$where: no Crypt::PK::(ECC|X25519)" unless $class eq 'Crypt::PK::ECC' || $class eq 'Crypt::PK::X25519';
+  my $class = _ecdh_key_class($key, $where);
   croak "$where: no private key" unless $key->is_private;
   return $epk if ref($epk) eq $class;
   return $class->new(ref $epk ? $epk : \$epk);
@@ -405,6 +411,9 @@ Supported algorithms:
  ECDH-ES+A192KW         see: ecdhaes_key_wrap() + ecdhaes_key_unwrap()
  ECDH-ES+A256KW         see: ecdhaes_key_wrap() + ecdhaes_key_unwrap()
  ECDH-ES                see: ecdh_key_wrap() + ecdh_key_unwrap()
+
+The ECDH-ES functions accept L<Crypt::PK::ECC>, L<Crypt::PK::X25519> and
+L<Crypt::PK::X448> keys. X448 support was added in version 0.040.
 
 =head1 EXPORT
 
@@ -596,7 +605,7 @@ ECDH+AESKW key agreement/wrap algorithm as defined in L<https://tools.ietf.org/h
    ($enc_cek, $epk) = ecdhaes_key_wrap($kek, $cek, $alg, $apu, $apv);
 
    # params:
-   #  $kek     .. ECC public key - Crypt::PK::ECC|X25519 instance
+   #  $kek     .. recipient's ECDH public key object
    #  $cek     .. content encryption key
    #  $alg     .. algorithm name e.g. 'ECDH-ES+A256KW' (see rfc7518)
    # optional params:
@@ -613,10 +622,10 @@ ECDH+AESKW key agreement/unwrap algorithm as defined in L<https://tools.ietf.org
    $cek = ecdhaes_key_unwrap($kek, $enc_cek, $alg, $epk, $apu, $apv);
 
    # params:
-   #  $kek     .. ECC private key - Crypt::PK::ECC|X25519 instance
+   #  $kek     .. recipient's ECDH private key object
    #  $enc_cek .. encrypted content encryption key
    #  $alg     .. algorithm name e.g. 'ECDH-ES+A256KW' (see rfc7518)
-   #  $epk     .. ephemeral ECC public key (JWK/JSON or Crypt::PK::ECC|X25519)
+   #  $epk     .. ephemeral public key (JWK hash, JSON string or matching key object)
    # optional params:
    #  $apu     .. base64url-encoded Agreement PartyUInfo Header Parameter
    #  $apv     .. base64url-encoded Agreement PartyVInfo Header Parameter
@@ -631,13 +640,13 @@ ECDH (Ephemeral Static) key agreement/wrap algorithm as defined in L<https://too
    ($cek, $epk) = ecdh_key_wrap($kek, $enc, $apu, $apv);
 
    # params:
-   #  $kek     .. ECC public key - Crypt::PK::ECC|X25519 instance
+   #  $kek     .. recipient's ECDH public key object
    #  $enc     .. encryption algorithm name e.g. 'A256GCM' (see rfc7518)
    # optional params:
    #  $apu     .. base64url-encoded Agreement PartyUInfo Header Parameter
    #  $apv     .. base64url-encoded Agreement PartyVInfo Header Parameter
 
-C<$cek> is binary octets; C<$epk> is a JWK/JSON string with the ephemeral ECC public key.
+C<$cek> contains binary octets. C<$epk> is a JSON string containing the ephemeral public JWK.
 
 =head2 ecdh_key_unwrap
 
@@ -647,9 +656,9 @@ ECDH (Ephemeral Static) key agreement/unwrap algorithm as defined in L<https://t
    $cek = ecdh_key_unwrap($kek, $enc, $epk, $apu, $apv);
 
    # params:
-   #  $kek     .. ECC private key - Crypt::PK::ECC|X25519 instance
+   #  $kek     .. recipient's ECDH private key object
    #  $enc     .. encryption algorithm name e.g. 'A256GCM' (see rfc7518)
-   #  $epk     .. ephemeral ECC public key (JWK/JSON or Crypt::PK::ECC|X25519)
+   #  $epk     .. ephemeral public key (JWK hash, JSON string or matching key object)
    # optional params:
    #  $apu     .. base64url-encoded Agreement PartyUInfo Header Parameter
    #  $apv     .. base64url-encoded Agreement PartyVInfo Header Parameter

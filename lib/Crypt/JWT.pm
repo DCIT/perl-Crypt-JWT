@@ -18,6 +18,7 @@ use Crypt::PK::ECC;
 use Crypt::PK::Ed25519;
 use Crypt::PK::Ed448;
 use Crypt::PK::X25519;
+use Crypt::PK::X448;
 use Crypt::PRNG qw(random_bytes);
 use Crypt::KeyWrap ':all';
 use Crypt::AuthEnc::GCM qw(gcm_encrypt_authenticate gcm_decrypt_verify);
@@ -49,7 +50,7 @@ my $JWS_UNENCODED_RE = qr/\A([a-zA-Z0-9_-]+=*)\.([\x20-\x2D\x2F-\x7E]*)\.([a-zA-
 # JWK: https://tools.ietf.org/html/rfc7517
 # JWA: https://tools.ietf.org/html/rfc7518
 # JWT: https://tools.ietf.org/html/rfc7519
-# X25519/Ed25519 https://tools.ietf.org/html/rfc8037
+# X25519/X448/Ed25519/Ed448 https://tools.ietf.org/html/rfc8037
 
 sub _prepare_rsa_key {
   my ($key) = @_;
@@ -116,23 +117,19 @@ sub _prepare_eddsa_key {
   die $err;
 }
 
+my @ECDH_KEY_CLASSES = qw(Crypt::PK::ECC Crypt::PK::X25519 Crypt::PK::X448);
+
 sub _prepare_ecdh_key {
   my ($key) = @_;
   croak "JWT: undefined ECDH key" unless defined $key;
   croak "JWT: invalid ECDH key (cannot be scalar)" unless ref $key;
+  return $key if grep { ref($key) eq $_ } @ECDH_KEY_CLASSES;
 
-  # we need Crypt::PK::X25519 or Crypt::PK::ECC object
-  return $key if ref($key) =~ /^Crypt::PK::(ECC|X25519)$/;
-
-  if (ref($key) eq 'HASH' || ref($key) eq 'SCALAR') {
-    #HACK: this is ugly
-    my $rv = eval { Crypt::PK::ECC->new($key) } || eval { Crypt::PK::X25519->new($key) };
-    return $rv if defined $rv;
-  }
-  if (ref($key) eq 'ARRAY') {
-    #HACK: this is ugly
-    my $rv = eval { Crypt::PK::ECC->new(@$key) } || eval { Crypt::PK::X25519->new(@$key) };
-    return $rv if defined $rv;
+  croak "JWT: invalid ECDH key" unless ref($key) =~ /\A(?:HASH|SCALAR|ARRAY)\z/;
+  my @args = ref($key) eq 'ARRAY' ? @$key : ($key);
+  for my $class (@ECDH_KEY_CLASSES) {
+    my $pk = eval { $class->new(@args) };
+    return $pk if $pk;
   }
   croak "JWT: invalid ECDH key";
 }
@@ -1404,12 +1401,12 @@ Overview of supported keys:
  RSA-OAEP-384        private RSA key, see RSA-OAEP
  RSA-OAEP-512        private RSA key, see RSA-OAEP
  RSA1_5              private RSA key, see RSA-OAEP
- ECDH-ES             private ECC or X25519 key, perl HASH ref with JWK key structure,
+ ECDH-ES             private ECC, X25519 or X448 key, perl HASH ref with JWK key structure,
                      a reference to SCALAR string with PEM or DER or JSON/JWK data,
-                     an instance of Crypt::PK::ECC or Crypt::PK::X25519
- ECDH-ES+A128KW      private ECC or X25519 key, see ECDH-ES
- ECDH-ES+A192KW      private ECC or X25519 key, see ECDH-ES
- ECDH-ES+A256KW      private ECC or X25519 key, see ECDH-ES
+                     an instance of Crypt::PK::ECC, Crypt::PK::X25519 or Crypt::PK::X448
+ ECDH-ES+A128KW      private key, see ECDH-ES
+ ECDH-ES+A192KW      private key, see ECDH-ES
+ ECDH-ES+A256KW      private key, see ECDH-ES
 
 Example using the key from C<jwk> token header:
 
@@ -1912,6 +1909,9 @@ Supported JWE 'alg' algorithms:
  ECDH-ES+A256KW
  ECDH-ES
 
+B<Since: 0.040> All four ECDH-ES algorithms accept X448 keys
+(C<kty=OKP>, C<crv=X448>) as specified in RFC 8037 section 3.2.
+
 Supported JWS algorithms:
 
  none   ...  no integrity (NOTE: disabled by default)
@@ -1994,12 +1994,12 @@ A key used for token encryption (JWE) or token signing (JWS). The value depends 
  RSA-OAEP-384        public RSA key, see RSA-OAEP
  RSA-OAEP-512        public RSA key, see RSA-OAEP
  RSA1_5              public RSA key, see RSA-OAEP
- ECDH-ES             public ECC or X25519 key, perl HASH ref with JWK key structure,
+ ECDH-ES             public ECC, X25519 or X448 key, perl HASH ref with JWK key structure,
                      a reference to SCALAR string with PEM or DER or JSON/JWK data,
-                     an instance of Crypt::PK::ECC or Crypt::PK::X25519
- ECDH-ES+A128KW      public ECC or X25519 key, see ECDH-ES
- ECDH-ES+A192KW      public ECC or X25519 key, see ECDH-ES
- ECDH-ES+A256KW      public ECC or X25519 key, see ECDH-ES
+                     an instance of Crypt::PK::ECC, Crypt::PK::X25519 or Crypt::PK::X448
+ ECDH-ES+A128KW      public key, see ECDH-ES
+ ECDH-ES+A192KW      public key, see ECDH-ES
+ ECDH-ES+A256KW      public key, see ECDH-ES
 
 =item keypass
 

@@ -14,7 +14,7 @@ WriteMakefile(
       'JSON'                => 0,
       'Exporter'            => '5.57',     # we need: use Exporter 'import';
       'Compress::Raw::Zlib' => '2.057',  # we need: -LimitOutput
-      'CryptX'              => '0.089',    # we need: Ed448
+      'CryptX'              => '0.089',    # we need: Ed448 and X448
       'Scalar::Util'        => 0,
       'Test::More'          => '0.88',     # we need: done_testing
     },

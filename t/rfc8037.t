@@ -5,13 +5,11 @@ use Test::More;
 use Crypt::JWT qw(encode_jwt decode_jwt);
 use Crypt::PK::Ed25519;
 use Crypt::PK::X25519;
+use Crypt::PK::X448;
 use Crypt::Misc qw(decode_b64u encode_b64u);
 
 # Test vectors from RFC 8037 (CFRG ECDH and Signatures in JOSE) Appendix A.
 # https://www.rfc-editor.org/rfc/rfc8037.txt
-#
-# Crypt::JWT supports Ed25519 (EdDSA) and X25519 (ECDH-ES). It does not
-# implement X448 / Ed448, so the §A.7 X448 example is omitted.
 
 my $ed25519_priv_jwk = {
     kty => "OKP", crv => "Ed25519",
@@ -106,6 +104,33 @@ my $ed25519_pub_jwk = {
     my $z = $eph_priv->shared_secret($bob_pub);
     is(unpack("H*", $z), $z_hex,
        "A.6 ECDH-ES X25519 shared secret Z matches RFC value");
+}
+
+#----------------------------------------------------------------------
+# A.7 ECDH-ES+A256KW with X448. Dave's private key is Bob's key from
+# RFC 7748 section 6.2. RFC 8037 gives the header and shared secret Z.
+#----------------------------------------------------------------------
+{
+    my $dave = {
+        kty => 'OKP', crv => 'X448', kid => 'Dave',
+        x => 'PreoKbDNIPW8_AtZm2_sz22kYnEHvbDU80W0MCfYuXL8PjT7QjKhPKcG3LV67D2uB73BxnvzNgk',
+        d => 'HDBqesKg4uCZCylEcMujOeZFN3KwdYEdj60NHWknwSC7XuiXKw0-ITdMnJIbCdGwNm8QtlFzmS0',
+    };
+    my $x = 'mwj3zDG34-Z9ItWuoSEHSic70rg94Jxj-qc9LCLF2bvINmRyQdlT1AxbEtqIEg1TF3-A5TLEH6A';
+    my $epk = Crypt::PK::X448->new({kty => 'OKP', crv => 'X448', x => $x});
+    my $z = Crypt::PK::X448->new($dave)->shared_secret($epk);
+    is(unpack('H*', $z), '07fff4181ac6cc95ec1c16a94a0f74d12da232ce40a77552281d282b'.
+                         'b60c0b56fd2464c335543936521c24403085d59a449a5037514a879d',
+       'A.7 X448 shared secret Z matches RFC value');
+
+    # Complete the example with Python cryptography using CEK 00..1f and IV 00..0b.
+    my $header = '{"alg":"ECDH-ES+A256KW","epk":{"kty":"OKP","crv":"X448","x":"'.$x.
+                 '"},"enc":"A256GCM","kid":"Dave"}';
+    my $token = encode_b64u($header).
+                '.ABql6YTt4woX4-qjm227v0vMLF9xw-dsEpulwY-uT-o4qfsrlQXIHw'.
+                '.AAECAwQFBgcICQoL.D2e6d6rFhnr7JA.sgh6tWKaVpQQaqE8fr-SAQ';
+    is(decode_jwt(token => $token, kid_keys => {keys => [$dave]}), 'Hello Dave',
+       'A.7 X448 ECDH-ES+A256KW decrypts with the recipient JWK selected by kid');
 }
 
 done_testing;

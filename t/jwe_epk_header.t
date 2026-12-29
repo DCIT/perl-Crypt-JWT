@@ -9,24 +9,41 @@ use Test::More;
 use Crypt::JWT qw(encode_jwt decode_jwt);
 use Crypt::PK::ECC;
 use Crypt::PK::X25519;
+use Crypt::PK::X448;
 use Crypt::Misc qw(decode_b64u);
 use JSON qw(decode_json);
 
+my @algs = qw(ECDH-ES ECDH-ES+A128KW ECDH-ES+A192KW ECDH-ES+A256KW);
 my %keys = (
   'P-256'  => Crypt::PK::ECC->new->generate_key('secp256r1'),
   'P-521'  => Crypt::PK::ECC->new->generate_key('secp521r1'),
   'X25519' => Crypt::PK::X25519->new->generate_key,
+  'X448'   => Crypt::PK::X448->new->generate_key,
 );
 
 for my $crv (sort keys %keys) {
   my $public = decode_json($keys{$crv}->export_key_jwk('public'));
-  for my $alg (qw(ECDH-ES ECDH-ES+A128KW ECDH-ES+A192KW ECDH-ES+A256KW)) {
+  for my $alg (@algs) {
     my $token  = encode_jwt(payload => 'test', alg => $alg, enc => 'A128GCM', key => $public);
     my $header = decode_json(decode_b64u((split /\./, $token)[0]));
     is(ref $header->{epk}, 'HASH', "$crv $alg: epk is a JSON object");
     is(eval { $header->{epk}{crv} }, $crv, "$crv $alg: epk crv");
+    is($header->{epk}{kty}, $public->{kty}, "$crv $alg: epk key type");
     is_deeply([grep { $_ eq 'd' } eval { keys %{$header->{epk}} }], [], "$crv $alg: epk has no private part");
     is(decode_jwt(token => $token, key => $keys{$crv}), 'test', "$crv $alg: round trip");
+  }
+}
+
+{
+  my $private = $keys{X448};
+  my $public = Crypt::PK::X448->new(\$private->export_key_pem('public'));
+  my $pem = $private->export_key_pem('private');
+  for my $alg (@algs) {
+    my $token = encode_jwt(payload => 'test', alg => $alg, enc => 'A256CBC-HS512', key => $public,
+                           serialization => 'flattened', extra_headers => {apu => 'QWxpY2U', apv => 'Qm9i'});
+    my ($header, $payload) = decode_jwt(token => $token, key => \$pem, decode_header => 1);
+    is(length(decode_b64u($header->{epk}{x})), 56, "X448 $alg: 56-byte public key");
+    is($payload, 'test', "X448 $alg: flattened round trip with apu and apv");
   }
 }
 

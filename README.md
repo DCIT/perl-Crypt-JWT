@@ -144,12 +144,12 @@ Named arguments:
         RSA-OAEP-384        private RSA key, see RSA-OAEP
         RSA-OAEP-512        private RSA key, see RSA-OAEP
         RSA1_5              private RSA key, see RSA-OAEP
-        ECDH-ES             private ECC or X25519 key, perl HASH ref with JWK key structure,
+        ECDH-ES             private ECC, X25519 or X448 key, perl HASH ref with JWK key structure,
                             a reference to SCALAR string with PEM or DER or JSON/JWK data,
-                            an instance of Crypt::PK::ECC or Crypt::PK::X25519
-        ECDH-ES+A128KW      private ECC or X25519 key, see ECDH-ES
-        ECDH-ES+A192KW      private ECC or X25519 key, see ECDH-ES
-        ECDH-ES+A256KW      private ECC or X25519 key, see ECDH-ES
+                            an instance of Crypt::PK::ECC, Crypt::PK::X25519 or Crypt::PK::X448
+        ECDH-ES+A128KW      private key, see ECDH-ES
+        ECDH-ES+A192KW      private key, see ECDH-ES
+        ECDH-ES+A256KW      private key, see ECDH-ES
 
     Example using the key from `jwk` token header:
 
@@ -618,6 +618,9 @@ Named arguments:
         ECDH-ES+A256KW
         ECDH-ES
 
+    **Since: 0.040** All four ECDH-ES algorithms accept X448 keys
+    (`kty=OKP`, `crv=X448`) as specified in RFC 8037 section 3.2.
+
     Supported JWS algorithms:
 
         none   ...  no integrity (NOTE: disabled by default)
@@ -700,12 +703,12 @@ Named arguments:
         RSA-OAEP-384        public RSA key, see RSA-OAEP
         RSA-OAEP-512        public RSA key, see RSA-OAEP
         RSA1_5              public RSA key, see RSA-OAEP
-        ECDH-ES             public ECC or X25519 key, perl HASH ref with JWK key structure,
+        ECDH-ES             public ECC, X25519 or X448 key, perl HASH ref with JWK key structure,
                             a reference to SCALAR string with PEM or DER or JSON/JWK data,
-                            an instance of Crypt::PK::ECC or Crypt::PK::X25519
-        ECDH-ES+A128KW      public ECC or X25519 key, see ECDH-ES
-        ECDH-ES+A192KW      public ECC or X25519 key, see ECDH-ES
-        ECDH-ES+A256KW      public ECC or X25519 key, see ECDH-ES
+                            an instance of Crypt::PK::ECC, Crypt::PK::X25519 or Crypt::PK::X448
+        ECDH-ES+A128KW      public key, see ECDH-ES
+        ECDH-ES+A192KW      public key, see ECDH-ES
+        ECDH-ES+A256KW      public key, see ECDH-ES
 
 - keypass
 
