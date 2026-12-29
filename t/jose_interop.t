@@ -145,4 +145,76 @@ my $no_kid = encode_jwt(alg => 'HS256', key => $key, payload => 'test');
 eval { decode_jwt(token => $no_kid, kid_keys => $jwks) };
 like($@, qr/kid_keys lookup failed/, 'missing kid remains distinct from an empty kid');
 
+# Flattened tokens from JavaScript jose 6.3.1. The JWS signing input starts
+# with a dot when the protected header is absent.
+my $hs = $key x 2;
+my $jws = {
+  header => {alg => 'HS256'}, payload => 'dGVzdA',
+  signature => 'y64aOv4Y8poKCy_SA9LTrkSNh-5Qe-K7povufp1Wzoo',
+};
+check_payload('JWS without protected', 'test', token => encode_json($jws), key => $hs, accepted_alg => 'HS256');
+my $empty_jws = { %$jws, payload => '', signature => '-nTxRXrHfi0ThFhqBwriZjTVtV4rt_7KcBctlyco3do' };
+check_payload('JWS without protected and with empty payload', '', token => encode_json($empty_jws), key => $hs);
+
+my $split_jws = { %$jws, protected => 'eyJraWQiOiIwIn0', signature => 'oHScIPCCgRdScxUI567CWC4S6cUL1PA1mnLb7TuAHWE' };
+my $hs_keys = {keys => [{kty => 'oct', kid => '0', k => encode_b64u($hs)}]};
+my ($hdr, $data) = eval { decode_jwt(token => encode_json($split_jws), kid_keys => $hs_keys, decode_header => 1) };
+is($data, 'test', 'JWS with protected kid and unprotected alg') or diag $@;
+is_deeply($hdr, {kid => '0', alg => 'HS256'}, 'JWS returns both headers');
+
+# Without a protected header, the JWE authentication input is empty or
+# starts with a dot followed by the encoded external AAD.
+my $jwe = {
+  header => {alg => 'dir', enc => 'A128GCM'},
+  ciphertext => 'oVd-kQ', iv => '79hVk5pyIW97uCAV', tag => '1Il-A43sGPrz7i4jz6SJqQ',
+};
+my $shared_jwe = {
+  unprotected => {alg => 'dir', enc => 'A128GCM'}, aad => 'YWFk',
+  ciphertext => 'KLLlnw', iv => 'K84T4qsfvKR1BC1X', tag => 'v0a1qPTUnroJI1gktYnvZw',
+};
+my $split_jwe = {
+  header => {alg => 'A128KW', kid => '0'}, unprotected => {enc => 'A128CBC-HS256'}, aad => 'YWFk',
+  encrypted_key => 'yNLhPp2VGSYI0TemwGILtZzQunkfUuwuyeBEqDd_cVRe-1wyANs7UA',
+  ciphertext => 'B9qayD9cOS5kqj_qfoBjSw', iv => 'OByPCnCPyZgoLCkSaFhEgg', tag => 'LMlAQe1oORE6VSvZ2OlCRQ',
+};
+check_payload('JWE with only header', 'test', token => encode_json($jwe), key => $key);
+check_payload('JWE with only unprotected and AAD', 'test', token => encode_json($shared_jwe), key => $key);
+check_payload('JWE with split headers and AAD', 'test', token => encode_json($split_jwe), kid_keys => $jwks,
+              accepted_alg => 'A128KW', accepted_enc => 'A128CBC-HS256');
+
+eval { decode_jwt(token => encode_json($jws), key => $hs, accepted_alg => 'HS512') };
+like($@, qr/not accepted_alg/, 'enforce accepted_alg on unprotected JWS alg');
+eval { decode_jwt(token => encode_json({%$split_jws, signature => $jws->{signature}}), key => $hs) };
+like($@, qr/JWS: invalid signature/, 'JWS still authenticates protected bytes when alg is unprotected');
+eval { decode_jwt(token => encode_json({%$shared_jwe, aad => 'eA'}), key => $key) };
+like($@, qr/JWE: tag mismatch/, 'JWE without protected still authenticates AAD');
+eval { decode_jwt(token => encode_json({%$jws, header => {alg => 'none'}, signature => ''})) };
+like($@, qr/alg 'none' not allowed/, 'unprotected alg none still requires allow_none');
+
+for my $case (['JWS', $jws, $hs], ['JWE', $jwe, $key]) {
+  my ($what, $token, $k) = @$case;
+  for my $bad (undef, '', '0', [], encode_b64u('[]')) {
+    eval { decode_jwt(token => encode_json({%$token, protected => $bad}), key => $k) };
+    like($@, qr/$what: invalid header part/, "$what rejects protected " . encode_json([$bad]));
+  }
+  my %missing = %$token;
+  delete $missing{header};
+  eval { decode_jwt(token => encode_json(\%missing), key => $k) };
+  like($@, qr/$what: missing header/, "$what requires at least one header");
+  eval { decode_jwt(token => encode_json({%$token, header => {}}), key => $k) };
+  like($@, qr/$what: missing header 'alg'/, "$what requires alg");
+}
+
+eval { decode_jwt(token => encode_json({%$jwe, header => {alg => 'dir'}}), key => $key) };
+like($@, qr/JWE: missing header 'enc'/, 'JWE requires enc');
+eval { decode_jwt(token => encode_json({%$jws, header => []}), key => $hs) };
+like($@, qr/JWS: invalid 'header'/, 'JWS rejects a non-object header');
+eval { decode_jwt(token => encode_json({%$jws, signature => undef}), key => $hs) };
+like($@, qr/JWS: invalid 'signature'/, 'JWS rejects a null signature');
+my $embedded = { %$jws, header => {alg => 'HS256', jwk => $hs_keys->{keys}[0]} };
+eval { decode_jwt(token => encode_json($embedded), key_from_jwk_header => 1) };
+like($@, qr/JWS: jwk header does not contain a key/, 'JWS ignores unprotected embedded keys');
+eval { decode_jwt(token => encode_json({%$jwe, unprotected => {zip => 'DEF'}}), key => $key) };
+like($@, qr/JWE: 'zip' must be protected/, 'JWE rejects unprotected compression');
+
 done_testing;

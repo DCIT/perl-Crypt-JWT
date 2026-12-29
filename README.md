@@ -55,6 +55,11 @@ Named arguments:
     (`.`-separated, 3 segments for JWS / 5 for JWE) and flattened JSON
     serialization are accepted.
 
+    Flattened JWS and JWE can omit `protected` when the unprotected headers
+    supply the required parameters. A flattened JWS can carry `alg` in `header`
+    even when `protected` is present. Use ["accepted\_alg"](#accepted_alg) to restrict the
+    algorithms you accept. The JWE `zip` parameter must appear in `protected`.
+
         ### JWS compact (3 segments)
         $t = "eyJhbGciOiJIUzI1NiJ9.dGVzdA.ujBihtLSr66CEWqN74SpLUkv28lra_CeHnxLmLNp4Jo";
         my $data = decode_jwt(token=>$t, key=>$k);
@@ -280,7 +285,7 @@ Named arguments:
 
     `0` (default) - ignore `jwk` header value when validating JWS signature
 
-    Keep in mind that enabling `key_from_jwk_header` requires the `jwk` header to exist and to be a valid RSA/ECDSA public key (otherwise it croaks).
+    Enabling `key_from_jwk_header` requires a valid RSA/ECDSA public key in the `jwk` parameter of the protected header.
 
 - allow\_none
 
