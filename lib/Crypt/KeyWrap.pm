@@ -11,7 +11,7 @@ our @EXPORT_OK = ( @{ $EXPORT_TAGS{'all'} } );
 our @EXPORT = qw();
 
 use Carp;
-use Crypt::Mode::ECB;
+use Crypt::Cipher;
 use Crypt::AuthEnc::GCM qw(gcm_encrypt_authenticate gcm_decrypt_verify);
 use Crypt::PRNG qw(random_bytes);
 use Crypt::KeyDerivation qw(pbkdf2);
@@ -36,10 +36,12 @@ sub _MSB {
   return $len > $bytes ? substr($data, 0, $bytes) : $data;
 }
 
+my $UV_SIZE = $Config{uvsize};
+
 sub _N2RAW {
   my ($bytes, $n) = @_;
   if ($bytes == 8) {
-    return pack("N", 0) . pack("N", $n) if $Config{uvsize} == 4; #workaround
+    return pack("N", 0) . pack("N", $n) if $UV_SIZE == 4; # avoid a 32-bit shift on 32-bit Perl
     return pack("N", $n >> 32) . pack("N", $n & 0xFFFFFFFF);
   }
   return pack("N", $n & 0xFFFFFFFF) if $bytes == 4;
@@ -68,7 +70,6 @@ sub aes_key_wrap {
   croak "aes_key_wrap: cipher must be AES or DES_EDE" unless $cipher eq 'AES' || $cipher eq 'DES_EDE';
   croak "aes_key_wrap: padding not allowed with DES_EDE" if $padding && $cipher eq 'DES_EDE';
 
-  my $ECB = Crypt::Mode::ECB->new($cipher, 0);
   my $blck = $cipher eq 'DES_EDE' ? 4 : 8; # semiblock size in bytes, for AES 8, for 3DES 4
 
   # IV selection per RFC 3394 (KW, no padding) vs RFC 5649 (KWP, with padding).
@@ -89,12 +90,14 @@ sub aes_key_wrap {
     $IV = pack("H*", "A6" x $blck);
   }
 
+  # Every round operates on one complete block with the same KEK.
+  my $block_cipher = Crypt::Cipher->new($cipher, $kek);
   my $n = length($pt_data) / $blck;
   $P->[$_] = substr($pt_data, $_*$blck, $blck) for (0..$n-1);
 
   if ($n == 1) {
-    return $inverse ? $ECB->decrypt($IV . $P->[0], $kek)
-                    : $ECB->encrypt($IV . $P->[0], $kek);
+    return $inverse ? $block_cipher->decrypt($IV . $P->[0])
+                    : $block_cipher->encrypt($IV . $P->[0]);
   }
 
   $A = $IV;
@@ -102,8 +105,8 @@ sub aes_key_wrap {
 
   for my $j (0..5) {
     for my $i (0..$n-1) {
-      $B = $inverse ? $ECB->decrypt($A . $R->[$i], $kek)
-                    : $ECB->encrypt($A . $R->[$i], $kek);
+      $B = $inverse ? $block_cipher->decrypt($A . $R->[$i])
+                    : $block_cipher->encrypt($A . $R->[$i]);
       $A = _MSB($blck, $B) ^ _N2RAW($blck, ($n*$j)+$i+1);
       $R->[$i] = _LSB($blck, $B);
     }
@@ -128,7 +131,6 @@ sub aes_key_unwrap {
   croak "aes_key_unwrap: cipher must be AES or DES_EDE" unless $cipher eq 'AES' || $cipher eq 'DES_EDE';
   croak "aes_key_unwrap: padding not allowed with DES_EDE" if $padding && $cipher eq 'DES_EDE';
 
-  my $ECB = Crypt::Mode::ECB->new($cipher, 0);
   my $blck = $cipher eq 'DES_EDE' ? 4 : 8; # semiblock size in bytes, for AES 8, for 3DES 4
 
   # Wrapped data must be at least IV + 1 semiblock and an exact semiblock
@@ -137,12 +139,13 @@ sub aes_key_unwrap {
   croak "aes_key_unwrap: ct too short ($ct_len bytes, need at least " . (2*$blck) . ")" if $ct_len < 2 * $blck;
   croak "aes_key_unwrap: ct length not a multiple of $blck" if $ct_len % $blck != 0;
 
+  my $block_cipher = Crypt::Cipher->new($cipher, $kek);
   my $n = $ct_len / $blck - 1;
   $C->[$_] = substr($ct_data, $_*$blck, $blck) for (0..$n); # n+1 semiblocks
 
   if ($n==1) {
-    $B = $inverse ? $ECB->encrypt($C->[0] . $C->[1], $kek)
-                  : $ECB->decrypt($C->[0] . $C->[1], $kek);
+    $B = $inverse ? $block_cipher->encrypt($C->[0] . $C->[1])
+                  : $block_cipher->decrypt($C->[0] . $C->[1]);
     $A = _MSB($blck, $B);
     $R->[0] = _LSB($blck, $B);
   }
@@ -151,8 +154,8 @@ sub aes_key_unwrap {
     $R->[$_] = $C->[$_+1] for (0..$n-1);
     for(my $j=5; $j>=0; $j--) {
       for(my $i=$n-1; $i>=0; $i--) {
-        $B = $inverse ? $ECB->encrypt(($A ^ _N2RAW($blck, $n*$j+$i+1)) . $R->[$i], $kek)
-                      : $ECB->decrypt(($A ^ _N2RAW($blck, $n*$j+$i+1)) . $R->[$i], $kek);
+        $B = $inverse ? $block_cipher->encrypt(($A ^ _N2RAW($blck, $n*$j+$i+1)) . $R->[$i])
+                      : $block_cipher->decrypt(($A ^ _N2RAW($blck, $n*$j+$i+1)) . $R->[$i]);
         $A = _MSB($blck, $B);
         $R->[$i] = _LSB($blck, $B);
       }

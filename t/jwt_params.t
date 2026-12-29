@@ -3,6 +3,7 @@ use warnings;
 use Test::More;
 
 use Crypt::JWT qw(encode_jwt decode_jwt);
+use Crypt::Mac::HMAC qw(hmac);
 use Crypt::PK::ECC;
 use Crypt::PK::RSA;
 use Crypt::Misc qw(encode_b64u);
@@ -373,6 +374,27 @@ for ([qw/PBES2-HS256+A128KW A128GCM/], ['HS512', '']) {
 }
 
 {
+  my $key = 'k' x 64;
+  for my $bits (256, 384, 512) {
+    my $alg = "HS$bits";
+    my $jwk = {kty => 'oct', k => encode_b64u($key), alg => $alg};
+    my $input = encode_b64u(qq({"alg":"$alg"})) . '.' . encode_b64u($p);
+    my $expected = "$input." . encode_b64u(hmac("SHA$bits", $key, $input));
+    my %args = (alg => $alg, key => $key, payload => $p);
+    is(encode_jwt(%args), $expected, "$alg compact token with only alg");
+    my $custom = encode_jwt(%args, extra_headers => {kid => '0'});
+    my ($header) = decode_jwt(token => $custom, key => $key, decode_header => 1);
+    is_deeply($header, {alg => $alg, kid => '0'}, "$alg preserves custom headers");
+    is(encode_jwt(%args, key => $jwk, strict_key_policy => 1), $expected, "$alg signs the same bytes with a JWK");
+    is(decode_jwt(token => $expected, key => $jwk, strict_key_policy => 1), $p, "$alg verifies with a JWK");
+    eval { decode_jwt(token => $expected, key => 'x' x 64) };
+    like($@, qr/invalid signature/, "$alg rejects a different raw key");
+  }
+  eval { encode_jwt(alg => 'HS256', key => $key, payload => $p, extra_headers => 0) };
+  like($@, qr/headers must be a hash reference/, 'false extra_headers still triggers validation');
+}
+
+{
   my $key = 'k' x 32;
   my %signer = (alg => 'HS256', key => $key);
   for my $format (qw(compact flattened general)) {
@@ -386,6 +408,24 @@ for ([qw/PBES2-HS256+A128KW A128GCM/], ['HS512', '']) {
 
   for my $args (\%signer, {alg => 'dir', enc => 'A256GCM', key => $key}) {
     my $name = $args->{alg};
+    for my $claim (qw(exp nbf)) {
+      my $start = time;
+      my $t = encode_jwt(%$args, payload => {}, "relative_$claim" => 0);
+      my $claims = decode_jwt(token => $t, key => $key, ignore_claims => 1);
+      ok(defined $claims->{$claim} && $claims->{$claim} >= $start && $claims->{$claim} <= time,
+         "$name relative_$claim of zero generates the current time");
+    }
+    my $empty = encode_jwt(%$args, payload => {});
+    for my $claim (qw(iss sub jti)) {
+      eval { decode_jwt(token => $empty, key => $key, "verify_$claim" => '') };
+      like($@, qr/$claim claim required but missing/, "$name checks an empty verify_$claim");
+    }
+    for my $case ([{z => 0, a => "\x{20ac}"}, qq({"a":"\xe2\x82\xac","z":0})],
+                  [[{y => 1, b => 2}], '[{"b":2,"y":1}]'], [{}, '{}']) {
+      my $t = encode_jwt(%$args, payload => $case->[0]);
+      is(decode_jwt(token => $t, key => $key, decode_payload => 0), $case->[1],
+         "$name successive payloads preserve canonical UTF-8 JSON");
+    }
     for my $json ('0', 'false', 'null', '""', '"0"', 'true', '1', '"hello"') {
       my $t = encode_jwt(%$args, payload => $json);
       my $value = eval { decode_jwt(token => $t, key => $key, decode_payload => 1) };

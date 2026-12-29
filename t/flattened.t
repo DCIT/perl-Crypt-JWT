@@ -154,4 +154,36 @@ my $distinct = encode_jwt(%jwe_args, extra_headers => {kid => '1'},
 my ($merged) = decode_jwt(token => $distinct, key => $oct, decode_header => 1);
 is_deeply([@$merged{qw(kid Kid KID)}], [qw(1 2 3)], 'header names are case-sensitive');
 
+# With only protected headers, compact and flattened tokens carry the same
+# authenticated segments. Change the serialization without re-signing or
+# re-encrypting, including the empty encrypted key for direct encryption.
+for my $alg (qw(HS256 dir A128GCMKW)) {
+    my $jws = $alg eq 'HS256';
+    my @names = $jws ? qw(protected payload signature) : qw(protected encrypted_key iv ciphertext tag);
+    my $key = $jws ? 'k' x 32 : $oct;
+    for my $format (qw(compact flattened)) {
+        my $extra = {kid => '0', typ => 'JWT'};
+        my $token = encode_jwt(alg => $alg, key => $key, serialization => $format, extra_headers => $extra,
+                               strict_key_policy => 1, payload => {sub => 'alice'}, ($jws ? () : (enc => 'A128GCM')));
+        is_deeply($extra, {kid => '0', typ => 'JWT'}, "$format $alg leaves caller headers alone");
+        if ($format eq 'compact') {
+            my %json;
+            @json{@names} = split /\./, $token, -1;
+            delete $json{encrypted_key} if $alg eq 'dir';
+            $token = encode_json(\%json);
+        }
+        else {
+            my $json = decode_json($token);
+            $token = join '.', map { exists $json->{$_} ? $json->{$_} : '' } @names;
+        }
+        my $calls = 0;
+        my ($hdr, $payload) = decode_jwt(token => $token, key => $key, accepted_alg => $alg,
+            strict_key_policy => 1, decode_header => 1, verify_sub => 'alice',
+            verify_typ => sub { ++$calls; $_[0] eq 'JWT' });
+        is($calls, 1, "$format $alg verifies typ once after conversion");
+        is($hdr->{kid}, '0', "$format $alg retains the protected kid");
+        is_deeply($payload, {sub => 'alice'}, "$format $alg authenticates in the other serialization");
+    }
+}
+
 done_testing;

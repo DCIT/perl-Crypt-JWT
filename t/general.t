@@ -135,6 +135,13 @@ rejects(sub { decode_jwt(%verify) }, qr/opt-in/, 'general decoding is opt-in');
 rejects(sub { decode_jwt(%verify, verify_signatures => ['a'], key => $a) }, qr/kid_keys/, 'explicit key cannot override required key lookup');
 rejects(sub { decode_jwt(%verify, verify_signatures => 'any', kid_keys => {keys => [@{$keys->{keys}}[0,0]]}) },
         qr/duplicate kid/, 'invalid trusted key sets fail outside individual signature checks');
+for my $kty (qw(RSA EC OKP)) {
+  my $asym = {kid => 'other', kty => $kty};
+  for my $mixed ([$asym, @{$keys->{keys}}], [@{$keys->{keys}}, $asym]) {
+    rejects(sub { decode_jwt(%verify, verify_signatures => 'any', kid_keys => {keys => $mixed}) },
+            qr/mixes symmetric/, "reject mixed JWKS starting with $mixed->[0]{kty} (oct and $kty)");
+  }
+}
 my $restricted = { keys => [ $keys->{keys}[0], {%{$keys->{keys}[1]}, key_ops => ['sign']} ] };
 rejects(sub { decode_jwt(%verify, verify_signatures => 'all', kid_keys => $restricted) },
         qr/verification failed/, 'enforce JWK key_ops for every signature');
@@ -193,6 +200,28 @@ ok($rec->[1]{header}{iv} && $rec->[1]{header}{tag}, 'GCMKW IV and tag per recipi
 is(ref($rec->[2]{header}{epk}), 'HASH', 'ECDH ephemeral JWK per recipient');
 ok($rec->[3]{header}{p2s} && $rec->[3]{header}{p2c} == 1000, 'PBES2 salt and count per recipient');
 my %decrypt = (token => $jwe, serialization => 'general');
+{
+  my @headers = ({}, {kid => 'other'}, {kid => '0'});
+  my $set = {keys => [{kid => '0', kty => 'oct', k => encode_b64u($a)}]};
+  my $signed = encode_jwt(%jws, signatures => [
+    map { {alg => 'HS256', key => $a, extra_headers => $_} } @headers
+  ]);
+  my $wrapped = encode_jwt(%jwe, recipients => [
+    map { {alg => 'A256KW', key => $a, unprotected_headers => $_} } @headers
+  ]);
+  for my $case (['JWS', $signed], ['JWE', $wrapped]) {
+    my ($what, $message) = @$case;
+    my %args = (token => $message, serialization => 'general', kid_keys => $set, decode_header => 1);
+    my @misses;
+    local $SIG{__DIE__} = sub { push @misses, $_[0] if $_[0] =~ /kid_keys lookup failed/ };
+    my ($got) = decode_jwt(%args);
+    is($got->{kid}, '0', "$what skips missing and unknown IDs and accepts ID '0'");
+    is_deeply(\@misses, [], "$what skips absent keys without throwing");
+    ($got) = decode_jwt(%args, key => $a);
+    ok(!exists $got->{kid}, "$what explicit key takes precedence on the first entry without kid");
+    rejects(sub { decode_jwt(%args, kid_keys => {keys => []}) }, qr/no matching/, "$what no matching key");
+  }
+}
 {
   my $signed = encode_jwt(%jws, signatures => [
     map { {alg => 'HS256', key => $a, extra_headers => {typ => $_}} } qw(first second)

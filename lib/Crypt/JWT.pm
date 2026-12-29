@@ -36,15 +36,19 @@ our $MAX_JOSE_ENTRIES   = 64;                # max signatures or recipients in G
 our $MIN_HMAC_KEY_LEN   = 4;                 # minimum HMAC key length (bytes) for HS256/HS384/HS512
 our $MIN_RSA_BITS       = 2048;              # minimum RSA modulus size (bits) for RS*/PS*/RSA-OAEP*/RSA1_5
 
-my $JWS_ALG = qr/(?:EdDSA|Ed25519|Ed448|(?:HS|RS|PS)(?:256|384|512)|ES(?:256|256K|384|512))/;
+my %HMAC_DIGEST = (HS256 => 'SHA256', HS384 => 'SHA384', HS512 => 'SHA512');
+my %HMAC_HEADER = map { $_ => encode_b64u(encode_json({alg => $_})) } keys %HMAC_DIGEST;
+my %JWS_ALG = map { $_ => 1 } (keys %HMAC_DIGEST, qw(
+  RS256 RS384 RS512 PS256 PS384 PS512
+  ES256 ES256K ES384 ES512 EdDSA Ed25519 Ed448
+));
 my %AES_KW_LEN = (A128KW => 16, A192KW => 24, A256KW => 32,
                   A128GCMKW => 16, A192GCMKW => 24, A256GCMKW => 32);
 my %JWE_ALG = map { $_ => 1 } ('dir', 'ECDH-ES', keys %AES_KW_LEN, Crypt::KeyWrap::_wrap_algorithms());
 my %EC_CURVE_FOR = (ES256 => 'P-256', ES256K => 'secp256k1', ES384 => 'P-384', ES512 => 'P-521',
                     ES521 => 'P-521'); # ES521 is a legacy JWK alias only
 
-# Compact JWE can have empty ciphertext (fourth segment). Reject padding alone.
-my $TOKEN_RE_STRICT  = qr/^([a-zA-Z0-9_-]+)=*\.([a-zA-Z0-9_-]*)=*\.([a-zA-Z0-9_-]*)=*(?:\.(?!=)([a-zA-Z0-9_-]*)=*\.([a-zA-Z0-9_-]+)=*)?$/;
+# The default compact pattern is in decode_jwt. This variant retains padding.
 my $TOKEN_RE_PADDING = qr/^([a-zA-Z0-9_-]+=*)\.([a-zA-Z0-9_-]*=*)\.([a-zA-Z0-9_-]*=*)(?:\.(?!=)([a-zA-Z0-9_-]*=*)\.([a-zA-Z0-9_-]+=*))?$/;
 # RFC 7797 section 5.2. An '=' in the middle field is payload data.
 my $JWS_UNENCODED_RE = qr/\A([a-zA-Z0-9_-]+=*)\.([\x20-\x2D\x2F-\x7E]*)\.([a-zA-Z0-9_-]*=*)\z/;
@@ -176,8 +180,13 @@ sub _index_kid_keys {
         croak "JWT: kid_keys contains duplicate kid '$k->{kid}'" if exists $index{$k->{kid}};
         $index{$k->{kid}} = $k;
       }
-      $has_oct  = 1 if ($k->{kty} || '') eq 'oct';
-      $has_asym = 1 if ($k->{kty} || '') =~ /^(RSA|EC|OKP)$/;
+      my $kty = $k->{kty} || '';
+      if ($kty eq 'oct') {
+        $has_oct = 1;
+      }
+      elsif (!$has_asym && $kty =~ /^(?:RSA|EC|OKP)$/) {
+        $has_asym = 1;
+      }
     }
     croak "JWT: kid_keys mixes symmetric (oct) and asymmetric keys" if $has_oct && $has_asym;
   }
@@ -233,7 +242,7 @@ sub _prepare_json_headers {
     $token->{protected} = '';
   }
   for my $name (@unprotected) {
-    $token->{$name} = {} unless exists $token->{$name};
+    next unless exists $token->{$name};
     croak "$what: invalid '$name' (expected a JSON object)" unless ref $token->{$name} eq 'HASH';
   }
 }
@@ -262,9 +271,9 @@ sub _encode_headers {
   return {} unless defined $headers;
   croak "JWT: headers must be a hash reference" unless ref($headers) eq 'HASH';
   croak "JWT: invalid 'kid' (expected a JSON string)" if exists $headers->{kid} && !_is_json_string($headers->{kid});
-  my %copy = %$headers;
-  $copy{jwk} = _normalize_ec_jwk($copy{jwk}) if ref($copy{jwk}) eq 'HASH';
-  return \%copy;
+  my $copy = { %$headers };
+  $copy->{jwk} = _normalize_ec_jwk($copy->{jwk}) if ref($copy->{jwk}) eq 'HASH';
+  return $copy;
 }
 
 sub _resolve_key {
@@ -286,26 +295,31 @@ sub _resolve_key {
     return $what eq 'JWS' ? _strict_key($key, $alg, 'verify')
                           : _strict_key($key, $alg, 'decrypt', $header->{enc});
   }
+  return $key unless ref($key) eq 'HASH';
   $key = _normalize_ec_jwk($key);
   _check_jwk_constraints($key, $alg eq 'dir' ? $header->{enc} : $alg, $what);
   return $key;
 }
 
 # RFC 7515 and RFC 7516 section 7.2.1 require disjoint header names.
+# The two optional headers are already validated objects, so the existing
+# hashes suffice to check all pairs without building a separate name set.
 sub _check_disjoint_headers {
-  my ($what, $protected, @unprotected) = @_;
-  my %seen;
-  for my $header (@unprotected) {
-    next unless ref($header) eq 'HASH';
+  my ($what, $protected, $header, $shared) = @_;
+  if ($header) {
     for my $name (keys %$header) {
-      croak "$what: duplicate header parameter '$name'" if exists $protected->{$name} || $seen{$name}++;
+      croak "$what: duplicate header parameter '$name'" if exists $protected->{$name};
+    }
+  }
+  if ($shared) {
+    for my $name (keys %$shared) {
+      croak "$what: duplicate header parameter '$name'" if exists $protected->{$name} || ($header && exists $header->{$name});
     }
   }
 }
 
 sub _add_claims {
-  my ($payload, %args) = @_;
-  #### claims (defined for JWS only)
+  my ($payload, $args) = @_;
   # "exp"   Expiration Time
   # "nbf"   Not Before
   # "iat"   Issued At
@@ -314,10 +328,10 @@ sub _add_claims {
   # "aud"   Audience
   # "jti"   JWT ID
   my $now = time;
-  $payload->{iat} = $now                       if $args{auto_iat};
-  $payload->{exp} = $now + $args{relative_exp} if defined $args{relative_exp};
-  $payload->{nbf} = $now + $args{relative_nbf} if defined $args{relative_nbf};
-  $payload->{jti} = Crypt::Misc::random_v4uuid() if $args{auto_jti};
+  $payload->{iat} = $now                       if $args->{auto_iat};
+  $payload->{exp} = $now + $args->{relative_exp} if defined $args->{relative_exp};
+  $payload->{nbf} = $now + $args->{relative_nbf} if defined $args->{relative_nbf};
+  $payload->{jti} = Crypt::Misc::random_v4uuid() if $args->{auto_jti};
 }
 
 sub _normalize_ec_jwk {
@@ -549,11 +563,11 @@ sub _check_numeric_date {
 }
 
 sub _verify_claims {
-  my ($payload, %args) = @_;
+  my ($payload, $args) = @_;
 
-  return if $args{ignore_claims};
+  return if $args->{ignore_claims};
 
-  my $other = $args{verify_claims}; # { claim_name => check }
+  my $other = $args->{verify_claims}; # { claim_name => check }
   if (defined $other) {
     croak "JWT: verify_claims must be a HASH ref" unless ref $other eq 'HASH';
     for my $claim (sort keys %$other) {
@@ -564,57 +578,57 @@ sub _verify_claims {
 
   if (ref($payload) ne 'HASH') {
     for my $arg (qw(verify_exp verify_nbf verify_iat)) {
-      croak "JWT: cannot check $arg (payload not decoded JSON/HASH)" if $args{$arg};
+      croak "JWT: cannot check $arg (payload not decoded JSON/HASH)" if $args->{$arg};
     }
     # A defined matcher, including '' or '0', always requires a claim.
     for my $arg (qw(verify_iss verify_sub verify_aud verify_jti)) {
-      croak "JWT: cannot check $arg (payload not decoded JSON/HASH)" if defined $args{$arg};
+      croak "JWT: cannot check $arg (payload not decoded JSON/HASH)" if defined $args->{$arg};
     }
     croak "JWT: cannot check verify_claims (payload not decoded JSON/HASH)" if $other && %$other;
     return; # nothing to check
   }
 
-  my $leeway = $args{leeway} || 0;
+  my $leeway = $args->{leeway} || 0;
   my $now = time;
 
   ### exp
   if(defined $payload->{exp}) {
-    if (!defined $args{verify_exp} || $args{verify_exp}==1) {
+    if (!defined $args->{verify_exp} || $args->{verify_exp}==1) {
       _check_numeric_date($payload, 'exp');
       croak "JWT: exp claim check failed ($payload->{exp}/$leeway vs. $now)" if $payload->{exp} + $leeway <= $now;
     }
   }
-  elsif ($args{verify_exp} && $args{verify_exp}==1) {
+  elsif ($args->{verify_exp} && $args->{verify_exp}==1) {
     croak "JWT: exp claim required but missing"
   }
 
   ### nbf
   if(defined $payload->{nbf}) {
-    if (!defined $args{verify_nbf} || $args{verify_nbf}==1) {
+    if (!defined $args->{verify_nbf} || $args->{verify_nbf}==1) {
       _check_numeric_date($payload, 'nbf');
       croak "JWT: nbf claim check failed ($payload->{nbf}/$leeway vs. $now)" if $payload->{nbf} - $leeway > $now;
     }
   }
-  elsif ($args{verify_nbf} && $args{verify_nbf}==1) {
+  elsif ($args->{verify_nbf} && $args->{verify_nbf}==1) {
     croak "JWT: nbf claim required but missing"
   }
 
   ### iat
-  if (exists $args{verify_iat}) { #default (non existing verify_iat) == no iat check
+  if (exists $args->{verify_iat}) { #default (non existing verify_iat) == no iat check
     if(defined $payload->{iat}) {
-      if (!defined $args{verify_iat} || $args{verify_iat}==1) {
+      if (!defined $args->{verify_iat} || $args->{verify_iat}==1) {
         _check_numeric_date($payload, 'iat');
         croak "JWT: iat claim check failed ($payload->{iat}/$leeway vs. $now)" if $payload->{iat} - $leeway > $now;
       }
     }
-    elsif ($args{verify_iat} && $args{verify_iat}==1) {
+    elsif ($args->{verify_iat} && $args->{verify_iat}==1) {
       croak "JWT: iat claim required but missing"
     }
   }
 
   ### aud
-  if (defined $args{verify_aud}) {
-    my $check = $args{verify_aud};
+  if (defined $args->{verify_aud}) {
+    my $check = $args->{verify_aud};
     if (exists $payload->{aud}) {
       my $match = 0;
       # aud claim is a bit special as it can be either a string or an array of strings
@@ -639,10 +653,9 @@ sub _verify_claims {
   }
 
   ### iss, sub, jti
-  foreach my $claim (qw(iss sub jti)) {
-    my $check = $args{"verify_$claim"};
-    _check_claim($payload, $claim, $check, "verify_$claim") if defined $check;
-  }
+  _check_claim($payload, 'iss', $args->{verify_iss}, 'verify_iss') if defined $args->{verify_iss};
+  _check_claim($payload, 'sub', $args->{verify_sub}, 'verify_sub') if defined $args->{verify_sub};
+  _check_claim($payload, 'jti', $args->{verify_jti}, 'verify_jti') if defined $args->{verify_jti};
 
   ### other claims (e.g. nonce)
   if ($other) {
@@ -708,10 +721,18 @@ sub _payload_unzip {
   return $payload;
 }
 
+my $payload_encoder = JSON->new->utf8->canonical;
+# Backends differ in whether they allow top-level JSON scalars by default.
+my $payload_decoder = JSON->new->utf8->allow_nonref;
+
 sub _payload_enc {
-  my ($payload) = @_;
-  if (ref($payload) =~ /^(HASH|ARRAY)$/) {
-    $payload = JSON->new->utf8->canonical->encode($payload);
+  my ($payload, $args) = @_;
+  my $type = ref $payload;
+  if ($type eq 'HASH' || $type eq 'ARRAY') {
+    # Generate claims once, before signing or encrypting the shared payload.
+    _add_claims($payload, $args) if $type eq 'HASH' &&
+      ($args->{auto_iat} || defined $args->{relative_exp} || defined $args->{relative_nbf} || $args->{auto_jti});
+    $payload = $payload_encoder->encode($payload);
   }
   else {
     utf8::downgrade($payload, 1) or croak "JWT: payload cannot contain wide character";
@@ -719,14 +740,11 @@ sub _payload_enc {
   return $payload;
 }
 
-# Backends differ in whether they allow top-level JSON scalars by default.
-my $payload_json = JSON->new->utf8->allow_nonref;
-
 sub _payload_dec {
   my ($payload, $decode_payload) = @_;
   return $payload if defined $decode_payload && $decode_payload == 0;
   local $@;
-  my $decoded = eval { $payload_json->decode($payload) };
+  my $decoded = eval { $payload_decoder->decode($payload) };
   croak "JWT: payload not a valid JSON" if $decode_payload && $@;
   # Explicit JSON decoding maps null to undef. Auto mode preserves its bytes.
   return $decoded if $decode_payload || defined $decoded;
@@ -925,64 +943,83 @@ sub _decrypt_jwe_payload {
 }
 
 sub _check_jwe_headers {
-  my ($protected, @unprotected) = @_;
+  my ($protected, $recipient, $shared) = @_;
   # RFC 7516 sections 4.1.3 and 4.1.13 require integrity protection.
-  for my $header (@unprotected) {
-    next unless ref($header) eq 'HASH';
-    for my $name (qw(zip crit)) {
-      croak "JWE: '$name' must be protected" if exists $header->{$name};
-    }
+  for my $header ($recipient, $shared) {
+    next unless $header;
+    croak "JWE: 'zip' must be protected" if exists $header->{zip};
+    croak "JWE: 'crit' must be protected" if exists $header->{crit};
   }
   # No critical JWE extensions are supported.
   croak "JWE: invalid or unsupported 'crit' header" if exists $protected->{crit};
 }
 
-sub _encode_jwe {
-  my %args = @_;
-  my $general = exists $args{recipients};
-  my $payload = $args{payload};
-  my $enc = $args{enc};
-  croak "JWE: missing 'enc'" unless defined $enc;
-  croak "JWE: missing 'payload'" unless defined $payload;
-  my $protected = _encode_headers($args{extra_headers});
-  my $shared = _encode_headers($args{shared_unprotected_headers});
-  $protected->{enc} = $enc;
-  _add_claims($payload, %args) if ref $payload eq 'HASH';
-  $payload = _payload_enc($payload);
-  $payload = _payload_zip($payload, $protected, $args{zip}) if $args{zip};
-
+# Only General JSON needs a recipient list and a shared PBES2 budget.
+sub _encrypt_recipients {
+  my ($args, $protected, $shared) = @_;
   my ($cek, @recipients);
   my $budget = $MAX_PBES2_ITER;
-  for my $recipient (@{ $general ? $args{recipients} : [\%args] }) {
+  for my $recipient (@{$args->{recipients}}) {
     croak "JWE: missing 'key'" unless $recipient->{key};
     my $key = defined $recipient->{keypass} ? [$recipient->{key}, $recipient->{keypass}] : $recipient->{key};
     my $header = _encode_headers($recipient->{unprotected_headers});
     _check_jwe_headers($protected, $header, $shared);
-    # General JWE has only one protected header. Parameters generated by
-    # key management (epk, tag, iv, p2s, p2c) belong to each recipient.
-    my $params = $general ? $header : $protected;
-    $params->{alg} = $recipient->{alg};
+    # Generated parameters (epk, tag, iv, p2s, p2c) belong to each recipient.
+    $header->{alg} = $recipient->{alg};
     _check_disjoint_headers('JWE', $protected, $header, $shared);
-    my $merged = $general ? { %$protected, %$shared, %$header } : $protected;
-    $key = _strict_key($key, $recipient->{alg}, 'encrypt', $enc) if $args{strict_key_policy};
+    my $merged = { %$protected, %$shared, %$header };
+    $key = _strict_key($key, $recipient->{alg}, 'encrypt', $protected->{enc}) if $args->{strict_key_policy};
     my $ecek;
-    ($cek, $ecek) = _encrypt_jwe_cek($key, $merged, $params, $cek, $general ? \$budget : undef);
+    ($cek, $ecek) = _encrypt_jwe_cek($key, $merged, $header, $cek, \$budget);
     _check_disjoint_headers('JWE', $protected, $header, $shared);
-    my $entry = {};
+    my $entry = { header => $header };
     $entry->{encrypted_key} = encode_b64u($ecek) if length $ecek;
-    $entry->{header} = $header if keys %$header;
     push @recipients, $entry;
+  }
+  return ($cek, \@recipients);
+}
+
+sub _encode_jwe {
+  my ($args) = @_;
+  my $payload = $args->{payload};
+  my $enc = $args->{enc};
+  croak "JWE: missing 'enc'" unless defined $enc;
+  croak "JWE: missing 'payload'" unless defined $payload;
+  my $protected = _encode_headers($args->{extra_headers});
+  my $shared = defined $args->{shared_unprotected_headers}
+             ? _encode_headers($args->{shared_unprotected_headers}) : undef;
+  $protected->{enc} = $enc;
+  $payload = _payload_enc($payload, $args);
+  $payload = _payload_zip($payload, $protected, $args->{zip}) if $args->{zip};
+
+  my ($cek, $ecek, $header, $recipients);
+  if (exists $args->{recipients}) {
+    ($cek, $recipients) = _encrypt_recipients($args, $protected, $shared || {});
+  }
+  else {
+    croak "JWE: missing 'key'" unless $args->{key};
+    my $key = defined $args->{keypass} ? [$args->{key}, $args->{keypass}] : $args->{key};
+    $header = _encode_headers($args->{unprotected_headers}) if defined $args->{unprotected_headers};
+    _check_jwe_headers($protected, $header, $shared);
+    $protected->{alg} = $args->{alg};
+    _check_disjoint_headers('JWE', $protected, $header, $shared) if $header || $shared;
+    $key = _strict_key($key, $args->{alg}, 'encrypt', $enc) if $args->{strict_key_policy};
+    ($cek, $ecek) = _encrypt_jwe_cek($key, $protected, $protected);
+    # Key management may have added protected parameters.
+    _check_disjoint_headers('JWE', $protected, $header, $shared) if $header || $shared;
   }
 
   my $encoded = encode_b64u(encode_json($protected));
-  my $aad = defined $args{aad} && length $args{aad} ? encode_b64u($args{aad}) : undef;
+  my $aad = defined $args->{aad} && length $args->{aad} ? encode_b64u($args->{aad}) : undef;
   my ($ct, $iv, $tag) = _encrypt_jwe_payload($cek, $enc, $encoded, $aad, $payload);
-  if ($args{serialization} eq 'compact') {
-    return join '.', $encoded, ($recipients[0]{encrypted_key} || ''), map { encode_b64u($_) } ($iv, $ct, $tag);
+  if ($args->{serialization} eq 'compact') {
+    return join '.', $encoded, encode_b64u($ecek), encode_b64u($iv), encode_b64u($ct), encode_b64u($tag);
   }
-  my $token = $general ? { recipients => \@recipients } : $recipients[0];
-  $token->{protected} = $encoded;
-  $token->{unprotected} = $shared if keys %$shared;
+  my $token = { protected => $encoded };
+  $token->{recipients} = $recipients if $recipients;
+  $token->{encrypted_key} = encode_b64u($ecek) if defined $ecek && length $ecek;
+  $token->{header} = $header if $header && keys %$header;
+  $token->{unprotected} = $shared if $shared && keys %$shared;
   $token->{aad} = $aad if defined $aad;
   $token->{iv} = encode_b64u($iv);
   $token->{ciphertext} = encode_b64u($ct);
@@ -1006,94 +1043,122 @@ sub _decrypt_recipient {
   return _decrypt_jwe_payload($cek, $enc, $aad, $ct, $iv, $tag);
 }
 
-sub _decode_jwe {
-  my ($token, %args) = @_;
-  croak "JWE: detached and unencoded payloads require JWS" if exists $args{detached_payload} || $args{unencoded_payload};
-  my $general = exists $token->{recipients};
-  my $entries = $general ? $token->{recipients} : [$token];
-  if ($general) {
-    for my $name (qw(iv ciphertext tag protected aad)) {
-      next if ($name eq 'protected' || $name eq 'aad') && !exists $token->{$name};
-      _check_b64u($name, $token->{$name});
-      croak "JWE: empty '$name'" unless $name eq 'ciphertext' || length $token->{$name};
-    }
-    $token->{protected} = '' unless exists $token->{protected};
-    $token->{unprotected} = {} unless exists $token->{unprotected};
-    croak "JWE: invalid 'unprotected'" unless ref($token->{unprotected}) eq 'HASH';
+sub _jwe_header {
+  my ($protected, $recipient, $shared) = @_;
+  my $header = $protected;
+  if ($recipient || $shared) {
+    _check_disjoint_headers('JWE', $protected, $recipient, $shared);
+    $header = { %{$shared || {}}, %{$recipient || {}}, %$protected };
   }
-  my $protected = _b64u_to_hash($token->{protected});
-  my $shared = $token->{unprotected};
-  my $ct  = decode_b64u($token->{ciphertext});
-  my $iv  = decode_b64u($token->{iv});
-  my $tag = decode_b64u($token->{tag});
-  croak "JWE: invalid header part" unless $protected;
-  croak "JWE: invalid ct part" unless defined $ct;
-  croak "JWE: invalid iv part" if $token->{iv} && !$iv;
-  croak "JWE: invalid tag part" if $token->{tag} && !$tag;
-  my $aad = $token->{protected};
-  $aad .= ".$token->{aad}" if defined $token->{aad};
+  _check_jwe_headers($protected, $recipient, $shared);
+  croak "JWE: missing header 'alg'" unless $header->{alg};
+  croak "JWE: missing header 'enc'" unless $header->{enc};
+  return $header;
+}
 
+sub _decrypt_general_jwe {
+  my ($entries, $protected, $shared, $aad, $ct, $iv, $tag, $args) = @_;
   my (@candidates, $enc);
   for my $entry (@$entries) {
     my $recipient = exists $entry->{header} ? $entry->{header} : {};
     croak "JWE: invalid 'header'" unless ref($recipient) eq 'HASH';
-    _check_disjoint_headers('JWE', $protected, $recipient, $shared);
-    _check_jwe_headers($protected, $recipient, $shared);
-    my $header = { %$shared, %$recipient, %$protected };
-    croak "JWE: missing header 'alg'" unless $header->{alg};
-    croak "JWE: missing header 'enc'" unless $header->{enc};
+    my $header = _jwe_header($protected, $recipient, $shared);
     my $encrypted_key = exists $entry->{encrypted_key} ? $entry->{encrypted_key} : '';
-    if ($general) {
-      croak "JWE: invalid 'alg' or 'enc'" unless _is_json_string($header->{alg}) && _is_json_string($header->{enc});
-      croak "JWE: invalid 'kid'" if exists $header->{kid} && !_is_json_string($header->{kid});
-      croak "JWE: inconsistent 'enc'" if defined($enc) && $enc ne $header->{enc};
-      $enc = $header->{enc};
-      _check_b64u('encrypted_key', $encrypted_key);
-      my $direct = $header->{alg} eq 'dir' || $header->{alg} eq 'ECDH-ES';
-      croak "JWE: '$header->{alg}' requires a single recipient" if $direct && @$entries > 1;
-      croak "JWE: unexpected encrypted_key" if $direct && length $encrypted_key;
-      croak "JWE: missing encrypted_key" if !$direct && !length $encrypted_key;
-    }
+    croak "JWE: invalid 'alg' or 'enc'" unless _is_json_string($header->{alg}) && _is_json_string($header->{enc});
+    croak "JWE: invalid 'kid'" if exists $header->{kid} && !_is_json_string($header->{kid});
+    croak "JWE: inconsistent 'enc'" if defined($enc) && $enc ne $header->{enc};
+    $enc = $header->{enc};
+    _check_b64u('encrypted_key', $encrypted_key);
+    my $direct = $header->{alg} eq 'dir' || $header->{alg} eq 'ECDH-ES';
+    croak "JWE: '$header->{alg}' requires a single recipient" if $direct && @$entries > 1;
+    croak "JWE: unexpected encrypted_key" if $direct && length $encrypted_key;
+    croak "JWE: missing encrypted_key" if !$direct && !length $encrypted_key;
     push @candidates, [$header, $encrypted_key];
   }
 
   # Validate the trusted key set once, outside per-recipient error handling.
-  $args{kid_keys} = _index_kid_keys($args{kid_keys}) if exists $args{kid_keys} && !exists $args{key};
+  my $kid_index;
+  if (exists $args->{kid_keys} && !exists $args->{key}) {
+    $kid_index = $args->{kid_keys} = _index_kid_keys($args->{kid_keys});
+  }
+  my ($header, $payload);
+  _check_general_options('JWE', $args);
+  my $len = _enc_cek_len($enc);
+  my $gcm = $enc =~ /GCM\z/;
+  croak "JWE: invalid iv or tag length" unless length($iv) == ($gcm ? 12 : 16)
+                                        && length($tag) == ($gcm ? 16 : $len / 2);
+  my $budget = $MAX_PBES2_ITER;
+  croak "JWE: no matching recipient or authentication failed"
+    unless _check_accepted('enc', $enc, $args->{accepted_enc}, 1);
+  for my $candidate (@candidates) {
+    my $alg = $candidate->[0]{alg};
+    next unless $JWE_ALG{$alg} && _check_accepted('alg', $alg, $args->{accepted_alg}, 1);
+    # A missing key is routine when only one recipient belongs to us.
+    if ($kid_index) {
+      my $kid = $candidate->[0]{kid};
+      next unless defined $kid && exists $kid_index->{$kid};
+    }
+    # A successful unwrap alone does not authenticate the ciphertext.
+    # Do not expose recipient-specific cryptographic errors.
+    my $ok = eval {
+      $payload = _decrypt_recipient(@$candidate, $aad, $ct, $iv, $tag, $args, \$budget);
+      1;
+    };
+    next unless $ok && _verify_header($candidate->[0], $args->{verify_typ}, 1);
+    $header = $candidate->[0];
+    last;
+  }
+  croak "JWE: no matching recipient or authentication failed" unless $header;
+  return ($header, $payload);
+}
+
+# Compact JWE passes its five segments directly. JSON also carries
+# optional headers, external AAD and, in General JSON, a recipient list.
+sub _decode_jwe {
+  my ($args, $json, $encoded, $encrypted_key, $iv_part, $ct_part, $tag_part) = @_;
+  croak "JWE: detached and unencoded payloads require JWS" if exists $args->{detached_payload} || $args->{unencoded_payload};
+  my $general = $json && exists $json->{recipients};
+  if ($general) {
+    for my $name (qw(iv ciphertext tag protected aad)) {
+      next if ($name eq 'protected' || $name eq 'aad') && !exists $json->{$name};
+      _check_b64u($name, $json->{$name});
+      croak "JWE: empty '$name'" unless $name eq 'ciphertext' || length $json->{$name};
+    }
+    $json->{protected} = '' unless exists $json->{protected};
+    $json->{unprotected} = {} unless exists $json->{unprotected};
+    croak "JWE: invalid 'unprotected'" unless ref($json->{unprotected}) eq 'HASH';
+  }
+  if ($json) {
+    ($encoded, $iv_part, $ct_part, $tag_part) = @$json{qw(protected iv ciphertext tag)};
+    $encrypted_key = exists $json->{encrypted_key} ? $json->{encrypted_key} : '';
+  }
+  my $protected = _b64u_to_hash($encoded);
+  my $ct  = decode_b64u($ct_part);
+  my $iv  = decode_b64u($iv_part);
+  my $tag = decode_b64u($tag_part);
+  croak "JWE: invalid header part" unless $protected;
+  croak "JWE: invalid ct part" unless defined $ct;
+  croak "JWE: invalid iv part" if $iv_part && !$iv;
+  croak "JWE: invalid tag part" if $tag_part && !$tag;
+  my $aad = $encoded;
+  $aad .= ".$json->{aad}" if $json && defined $json->{aad};
+
   my ($header, $payload);
   if ($general) {
-    _check_general_options('JWE', \%args);
-    my $len = _enc_cek_len($enc);
-    my $gcm = $enc =~ /GCM\z/;
-    croak "JWE: invalid iv or tag length" unless length($iv) == ($gcm ? 12 : 16)
-                                          && length($tag) == ($gcm ? 16 : $len / 2);
-    my $budget = $MAX_PBES2_ITER;
-    croak "JWE: no matching recipient or authentication failed"
-      unless _check_accepted('enc', $enc, $args{accepted_enc}, $general);
-    for my $candidate (@candidates) {
-      my $alg = $candidate->[0]{alg};
-      next unless $JWE_ALG{$alg} && _check_accepted('alg', $alg, $args{accepted_alg}, $general);
-      # A successful unwrap alone does not authenticate the ciphertext.
-      # Do not expose recipient-specific cryptographic errors.
-      my $ok = eval {
-        $payload = _decrypt_recipient(@$candidate, $aad, $ct, $iv, $tag, \%args, \$budget);
-        1;
-      };
-      next unless $ok && _verify_header($candidate->[0], $args{verify_typ}, $general);
-      $header = $candidate->[0];
-      last;
-    }
-    croak "JWE: no matching recipient or authentication failed" unless $header;
+    ($header, $payload) = _decrypt_general_jwe($json->{recipients}, $protected, $json->{unprotected},
+                                               $aad, $ct, $iv, $tag, $args);
   }
   else {
-    $header = $candidates[0][0];
-    _check_accepted('alg', $header->{alg}, $args{accepted_alg});
-    _check_accepted('enc', $header->{enc}, $args{accepted_enc});
-    $payload = _decrypt_recipient(@{$candidates[0]}, $aad, $ct, $iv, $tag, \%args);
+    $header = $json ? _jwe_header($protected, $json->{header}, $json->{unprotected}) : _jwe_header($protected);
+    $args->{kid_keys} = _index_kid_keys($args->{kid_keys}) if exists $args->{kid_keys} && !exists $args->{key};
+    _check_accepted('alg', $header->{alg}, $args->{accepted_alg});
+    _check_accepted('enc', $header->{enc}, $args->{accepted_enc});
+    $payload = _decrypt_recipient($header, $encrypted_key, $aad, $ct, $iv, $tag, $args);
   }
   $payload = _payload_unzip($payload, $header->{zip}) if $header->{zip};
-  $payload = _payload_dec($payload, $args{decode_payload});
-  _verify_claims($payload, %args);
-  _verify_header($header, $args{verify_typ}) unless $general;
+  $payload = _payload_dec($payload, $args->{decode_payload});
+  _verify_claims($payload, $args);
+  _verify_header($header, $args->{verify_typ}) if !$general && defined $args->{verify_typ};
   return ($header, $payload);
 }
 
@@ -1102,10 +1167,10 @@ sub _sign_jws {
   return '' if $alg eq 'none'; # no integrity
   my $sig;
   my $data = "$b64u_header.$signing_payload";
-  if ($alg =~ /^HS(256|384|512)$/) { # HMAC integrity
-    $key = _prepare_oct_key($key);
+  if (my $digest = $HMAC_DIGEST{$alg}) {
+    $key = _prepare_oct_key($key) if ref($key) || !defined($key);
     croak "JWS: HMAC key shorter than minimum ($MIN_HMAC_KEY_LEN bytes)" if length($key) < $MIN_HMAC_KEY_LEN;
-    $sig = hmac("SHA$1", $key, $data);
+    $sig = hmac($digest, $key, $data);
   }
   elsif ($alg =~ /^RS(256|384|512)/) { # RSA+PKCS1-V1_5 signatures
     my $pk = _prepare_rsa_key($key);
@@ -1138,10 +1203,10 @@ sub _verify_jws {
   if ($alg eq 'none' ) { # no integrity
     return 1;
   }
-  elsif ($alg =~ /^HS(256|384|512)$/) { # HMAC integrity
-    $key = _prepare_oct_key($key);
+  elsif (my $digest = $HMAC_DIGEST{$alg}) {
+    $key = _prepare_oct_key($key) if ref($key) || !defined($key);
     croak "JWS: HMAC key shorter than minimum ($MIN_HMAC_KEY_LEN bytes)" if length($key) < $MIN_HMAC_KEY_LEN;
-    return 1 if slow_eq($sig, hmac("SHA$1", $key, $data));
+    return 1 if slow_eq($sig, hmac($digest, $key, $data));
   }
   elsif ($alg =~ /^RS(256|384|512)/) { # RSA+PKCS1-V1_5 signatures
     my $hash = "SHA$1";
@@ -1168,9 +1233,12 @@ sub _verify_jws {
 
 sub _check_jws_headers {
   my ($protected, $unprotected, $unencoded) = @_;
-  for my $name (qw(b64 crit)) {
-    croak "JWS: '$name' must be protected" if ref($unprotected) eq 'HASH' && exists $unprotected->{$name};
+  if ($unprotected) {
+    for my $name (qw(b64 crit)) {
+      croak "JWS: '$name' must be protected" if exists $unprotected->{$name};
+    }
   }
+  return unless $unencoded || exists $protected->{b64} || exists $protected->{crit};
   if (exists $protected->{b64}) {
     croak "JWS: 'b64' must be a JSON boolean" unless JSON::is_bool($protected->{b64});
   }
@@ -1184,7 +1252,7 @@ sub _check_jws_headers {
       croak "JWS: invalid 'crit' header"
         unless _is_json_string($name) && length($name) && !exists $critical{$name}
             && $name !~ /\A(?:alg|jku|jwk|kid|x5u|x5c|x5t|x5t#S256|typ|cty|crit)\z/
-            && (exists $protected->{$name} || exists $unprotected->{$name});
+            && (exists $protected->{$name} || ($unprotected && exists $unprotected->{$name}));
       $critical{$name} = 1;
     }
   }
@@ -1218,25 +1286,27 @@ sub _check_jws_text {
 }
 
 sub _encode_jws {
-  my %args = @_;
+  my ($args) = @_;
   croak "JWS: enc, aad and shared_unprotected_headers require JWE"
-    if exists $args{enc} || exists $args{aad} || exists $args{shared_unprotected_headers};
-  my $general = exists $args{signatures};
-  my $compact = $args{serialization} eq 'compact';
-  my $payload = $args{payload};
+    if exists $args->{enc} || exists $args->{aad} || exists $args->{shared_unprotected_headers};
+  my $general = exists $args->{signatures};
+  my $compact = $args->{serialization} eq 'compact';
+  my $payload = $args->{payload};
   croak "JWS: missing 'payload'" unless defined $payload;
 
-  # All signatures cover the same bytes, including any generated claims.
-  _add_claims($payload, %args) if ref $payload eq 'HASH';
-  $payload = _payload_enc($payload);
-  my $common = {};
-  $payload = _payload_zip($payload, $common, $args{zip}) if $args{zip};
-  my $unencoded = $args{unencoded_payload};
+  $payload = _payload_enc($payload, $args);
+  my $zip;
+  if ($args->{zip}) {
+    my $common = {};
+    $payload = _payload_zip($payload, $common, $args->{zip});
+    $zip = $common->{zip};
+  }
+  my $unencoded = $args->{unencoded_payload};
   my $signing_payload = $unencoded ? $payload : encode_b64u($payload);
-  my $part = $args{detached} ? '' : $signing_payload;
-  if ($unencoded && !$args{detached}) {
+  my $part = $args->{detached} ? '' : $signing_payload;
+  if ($unencoded && !$args->{detached}) {
     if (!$compact) {
-      croak "JWS: unencoded $args{serialization} payload must be UTF-8" unless utf8::decode($part);
+      croak "JWS: unencoded $args->{serialization} payload must be UTF-8" unless utf8::decode($part);
       _check_jws_text($part);
     }
     else {
@@ -1245,153 +1315,196 @@ sub _encode_jws {
     }
   }
 
-  my @signatures;
-  for my $signer (@{ $general ? $args{signatures} : [\%args] }) {
-    my $alg = $signer->{alg};
-    croak "JWS: alg 'none' not allowed" if $alg eq 'none' && ($general || !$args{allow_none});
-    croak "JWS: missing 'key'" if !$signer->{key} && $alg ne 'none';
-    my $protected = _encode_headers($signer->{extra_headers});
-    my $header = _encode_headers($signer->{unprotected_headers});
-    $protected->{alg} = $alg;
-    croak "JWS: use 'zip' for the shared payload" if $general && exists $protected->{zip};
-    $protected->{zip} = $common->{zip} if $args{zip};
-    if ($unencoded) {
-      $protected->{b64} = JSON::false unless exists $protected->{b64};
-      $protected->{crit} = ['b64'] unless exists $protected->{crit};
-    }
-    _check_jws_headers($protected, $header, $unencoded);
-    _check_jws_crit($protected);
-    _check_disjoint_headers('JWS', $protected, $header);
-    my $encoded = encode_b64u(encode_json($protected));
-    my $key = defined $signer->{keypass} ? [$signer->{key}, $signer->{keypass}] : $signer->{key};
-    $key = _strict_key($key, $alg, 'sign') if $args{strict_key_policy} && $alg ne 'none';
-    my $sig = _sign_jws($encoded, $signing_payload, $alg, $key);
-    return "$encoded.$part.$sig" if $compact;
-    my $entry = { protected => $encoded, signature => $sig };
-    $entry->{header} = $header if keys %$header;
-    push @signatures, $entry;
+  my $token;
+  if ($general) {
+    my @signatures = map { _encode_jws_signature($args, $signing_payload, $zip, $_) } @{$args->{signatures}};
+    $token = { signatures => \@signatures };
   }
-  my $token = $general ? { signatures => \@signatures } : $signatures[0];
-  $token->{payload} = $part unless $args{detached};
+  else {
+    $token = _encode_jws_signature($args, $signing_payload, $zip);
+    return $token if $compact;
+  }
+  $token->{payload} = $part unless $args->{detached};
   return encode_json($token);
 }
 
+# Compact serialization can return the token directly. Both JSON forms
+# use the same signature object, with the payload attached by the caller.
+sub _encode_jws_signature {
+  my ($args, $signing_payload, $zip, $signer) = @_;
+  my $general = defined $signer;
+  $signer ||= $args;
+  my $alg = $signer->{alg};
+  croak "JWS: alg 'none' not allowed" if $alg eq 'none' && ($general || !$args->{allow_none});
+  croak "JWS: missing 'key'" if !$signer->{key} && $alg ne 'none';
+  # Only the three fixed HMAC headers containing just 'alg' are precomputed.
+  my ($encoded, $header);
+  if (!defined $signer->{extra_headers} && !defined $signer->{unprotected_headers}
+      && !defined $zip && !$args->{unencoded_payload} && !ref($alg)) {
+    $encoded = $HMAC_HEADER{$alg};
+  }
+  unless (defined $encoded) {
+    my $protected = _encode_headers($signer->{extra_headers});
+    $header = _encode_headers($signer->{unprotected_headers}) if defined $signer->{unprotected_headers};
+    $protected->{alg} = $alg;
+    croak "JWS: use 'zip' for the shared payload" if $general && exists $protected->{zip};
+    $protected->{zip} = $zip if defined $zip;
+    if ($args->{unencoded_payload}) {
+      $protected->{b64} = JSON::false unless exists $protected->{b64};
+      $protected->{crit} = ['b64'] unless exists $protected->{crit};
+    }
+    _check_jws_headers($protected, $header, $args->{unencoded_payload});
+    _check_jws_crit($protected) if exists $protected->{crit};
+    _check_disjoint_headers('JWS', $protected, $header) if $header;
+    $encoded = encode_b64u(encode_json($protected));
+  }
+  my $key = defined $signer->{keypass} ? [$signer->{key}, $signer->{keypass}] : $signer->{key};
+  $key = _strict_key($key, $alg, 'sign') if $args->{strict_key_policy} && $alg ne 'none';
+  my $sig = _sign_jws($encoded, $signing_payload, $alg, $key);
+  if ($args->{serialization} eq 'compact') {
+    return $args->{detached} ? "$encoded..$sig" : "$encoded.$signing_payload.$sig";
+  }
+  my $entry = { protected => $encoded, signature => $sig };
+  $entry->{header} = $header if $header && keys %$header;
+  return $entry;
+}
+
 sub _verify_jws_entry {
-  my ($entry, $protected, $header, $part, $args) = @_;
+  my ($encoded, $signature, $protected, $header, $part, $args) = @_;
   my $alg = $header->{alg};
   if ($alg eq 'none') {
     croak "JWS: alg 'none' not allowed" unless $args->{allow_none};
-    croak "JWS: alg 'none' expects no signature" if length($entry->{signature});
+    croak "JWS: alg 'none' expects no signature" if length($signature);
     return;
   }
-  croak "JWS: unsupported alg '$alg'" unless $alg =~ /\A$JWS_ALG\z/;
+  croak "JWS: unsupported alg '$alg'" unless $JWS_ALG{$alg};
   my $key = _resolve_key('JWS', $header, $protected, $args);
-  croak "JWS: invalid signature" unless _verify_jws($entry->{protected}, $part, $entry->{signature}, $alg, $key);
+  croak "JWS: invalid signature" unless _verify_jws($encoded, $part, $signature, $alg, $key);
+}
+
+sub _jws_headers {
+  my ($encoded, $unprotected, $unencoded) = @_;
+  my $protected = _b64u_to_hash($encoded);
+  croak "JWS: invalid header part" unless $protected;
+  _check_disjoint_headers('JWS', $protected, $unprotected) if $unprotected;
+  _check_jws_headers($protected, $unprotected, $unencoded);
+  my $header = $unprotected ? { %$unprotected, %$protected } : $protected;
+  return ($protected, $header);
+}
+
+sub _jws_policy {
+  my ($args) = @_;
+  my $policy = exists $args->{verify_signatures} ? $args->{verify_signatures} : 'any';
+  my %required;
+  croak "JWS: ignore_signature is incompatible with General JSON" if $args->{ignore_signature};
+  if (ref($policy) eq 'ARRAY') {
+    croak "JWS: required signers need 'kid_keys' without an overriding 'key'"
+      unless exists $args->{kid_keys} && !exists $args->{key};
+    croak "JWS: empty verify_signatures list" unless @$policy;
+    for my $kid (@$policy) {
+      croak "JWS: invalid or duplicate required key ID" if !defined($kid) || ref($kid) || $required{$kid}++;
+    }
+    $policy = 'required';
+  }
+  elsif (!defined($policy) || ref($policy) || $policy !~ /\A(?:any|all)\z/) {
+    croak "JWS: verify_signatures must be 'any', 'all' or an array of key IDs";
+  }
+  return ($policy, \%required);
+}
+
+sub _verify_general_jws {
+  my ($entries, $part, $args, $policy, $required) = @_;
+  # Check the whole envelope before short-circuiting 'any'. RFC 7797
+  # section 3 requires the same effective b64 for every signature.
+  my (@candidates, $zip);
+  for my $entry (@$entries) {
+    _prepare_json_headers('JWS', $entry, 'header');
+    _check_b64u('protected', $entry->{protected});
+    croak "JWS: invalid 'signature'" unless _is_json_string($entry->{signature});
+    my ($protected, $header) = _jws_headers($entry->{protected}, $entry->{header}, $args->{unencoded_payload});
+    croak "JWS: missing or invalid 'alg'" unless _is_json_string($header->{alg}) && length $header->{alg};
+    croak "JWS: invalid 'kid'" if exists $header->{kid} && !_is_json_string($header->{kid});
+    croak "JWS: inconsistent 'zip'" if @candidates && ($zip || '') ne ($protected->{zip} || '');
+    $zip = $protected->{zip};
+    push @candidates, [$entry, $protected, $header];
+  }
+
+  my $kid_index;
+  if (exists $args->{kid_keys} && !exists $args->{key}) {
+    $kid_index = $args->{kid_keys} = _index_kid_keys($args->{kid_keys});
+  }
+  _check_general_options('JWS', $args);
+  my @verified;
+  for my $candidate (@candidates) {
+    my ($entry, $protected, $header) = @$candidate;
+    my $kid = $header->{kid};
+    next if $policy eq 'required' && (!defined($kid) || !exists $required->{$kid});
+    # A lookup miss must still fail 'all' and leave required IDs pending.
+    my $valid = _check_accepted('alg', $header->{alg}, $args->{accepted_alg}, 1)
+             && (!$kid_index || (defined $kid && exists $kid_index->{$kid}));
+    $valid &&= eval {
+      _check_jws_crit($protected);
+      croak "JWS: alg 'none' not allowed" if $header->{alg} eq 'none';
+      _check_b64u('signature', $entry->{signature});
+      _verify_jws_entry($entry->{protected}, $entry->{signature}, $protected, $header, $part, $args);
+      1;
+    };
+    $valid &&= _verify_header($header, $args->{verify_typ}, 1);
+    croak "JWS: signature verification failed" if !$valid && $policy eq 'all';
+    next unless $valid;
+    delete $required->{$kid} if $policy eq 'required';
+    push @verified, $header;
+    last if $policy eq 'any' || ($policy eq 'required' && !%$required);
+  }
+  croak "JWS: required signatures missing or invalid" if %$required;
+  croak "JWS: no matching valid signature" unless @verified;
+
+  return ($policy eq 'any' ? $verified[0] : \@verified, $zip);
 }
 
 sub _decode_jws {
-  my ($token, %args) = @_;
-  my $general = exists $token->{signatures};
-  my $entries = $general ? $token->{signatures} : [$token];
-  my $policy = exists $args{verify_signatures} ? $args{verify_signatures} : 'any';
-  my %required;
-  if ($general) {
-    croak "JWS: ignore_signature is incompatible with General JSON" if $args{ignore_signature};
-    if (ref($policy) eq 'ARRAY') {
-      croak "JWS: required signers need 'kid_keys' without an overriding 'key'"
-        unless exists $args{kid_keys} && !exists $args{key};
-      croak "JWS: empty verify_signatures list" unless @$policy;
-      for my $kid (@$policy) {
-        croak "JWS: invalid or duplicate required key ID" if !defined($kid) || ref($kid) || $required{$kid}++;
-      }
-      $policy = 'required';
-    }
-    elsif (!defined($policy) || ref($policy) || $policy !~ /\A(?:any|all)\z/) {
-      croak "JWS: verify_signatures must be 'any', 'all' or an array of key IDs";
-    }
-  }
-
-  my $part = $token->{payload};
-  my $unencoded = $args{unencoded_payload};
-  my $detached = exists $args{detached_payload};
+  my ($args, $encoded, $part, $signature, $unprotected, $entries) = @_;
+  my $general = defined $entries;
+  my ($policy, $required);
+  ($policy, $required) = _jws_policy($args) if $general;
+  my $unencoded = $args->{unencoded_payload};
+  my $detached = exists $args->{detached_payload};
   my $payload;
   if ($detached) {
-    $payload = $args{detached_payload};
+    $payload = $args->{detached_payload};
     croak "JWS: detached_payload must be an octet string" unless defined $payload && !ref($payload);
     $payload = _payload_enc($payload);
     $part = $unencoded ? $payload : encode_b64u($payload);
   }
 
-  # Check the whole envelope before short-circuiting 'any'. RFC 7797
-  # section 3 requires the same effective b64 for every signature.
-  my (@candidates, $zip);
-  for my $entry (@$entries) {
-    if ($general) {
-      _prepare_json_headers('JWS', $entry, 'header');
-      _check_b64u('protected', $entry->{protected});
-      croak "JWS: invalid 'signature'" unless _is_json_string($entry->{signature});
-    }
-    my $protected = _b64u_to_hash($entry->{protected});
-    croak "JWS: invalid header part" unless $protected;
-    my $unprotected = $entry->{header};
-    _check_disjoint_headers('JWS', $protected, $unprotected);
-    _check_jws_headers($protected, $unprotected, $unencoded);
-    _check_jws_crit($protected) unless $general;
-    my $header = { %$unprotected, %$protected };
-    if ($general) {
-      croak "JWS: missing or invalid 'alg'" unless _is_json_string($header->{alg}) && length $header->{alg};
-      croak "JWS: invalid 'kid'" if exists $header->{kid} && !_is_json_string($header->{kid});
-      croak "JWS: inconsistent 'zip'" if @candidates && ($zip || '') ne ($protected->{zip} || '');
-    }
+  my ($header, $zip);
+  if ($general) {
+    ($header, $zip) = _verify_general_jws($entries, $part, $args, $policy, $required);
+  }
+  else {
+    my $protected;
+    ($protected, $header) = _jws_headers($encoded, $unprotected, $unencoded);
+    _check_jws_crit($protected) if exists $protected->{crit};
     $zip = $protected->{zip};
-    push @candidates, [$entry, $protected, $header];
-  }
-
-  if (exists $args{kid_keys} && !exists $args{key} && !$args{ignore_signature}
-      && ($general || ($candidates[0][2]{alg} || '') ne 'none')) {
-    $args{kid_keys} = _index_kid_keys($args{kid_keys});
-  }
-  _check_general_options('JWS', \%args) if $general;
-  my @verified;
-  for my $candidate (@candidates) {
-    my ($entry, $protected, $header) = @$candidate;
-    if (!$general) {
-      unless ($args{ignore_signature}) {
-        croak "JWS: missing header 'alg'" unless $header->{alg};
-        _check_accepted('alg', $header->{alg}, $args{accepted_alg});
-        _verify_jws_entry(@$candidate, $part, \%args);
+    unless ($args->{ignore_signature}) {
+      if (exists $args->{kid_keys} && !exists $args->{key} && ($header->{alg} || '') ne 'none') {
+        $args->{kid_keys} = _index_kid_keys($args->{kid_keys});
       }
+      croak "JWS: missing header 'alg'" unless $header->{alg};
+      _check_accepted('alg', $header->{alg}, $args->{accepted_alg});
+      _verify_jws_entry($encoded, $signature, $protected, $header, $part, $args);
     }
-    else {
-      my $kid = $header->{kid};
-      next if $policy eq 'required' && (!defined($kid) || !exists $required{$kid});
-      my $valid = _check_accepted('alg', $header->{alg}, $args{accepted_alg}, $general) && eval {
-        _check_jws_crit($protected);
-        croak "JWS: alg 'none' not allowed" if $header->{alg} eq 'none';
-        _check_b64u('signature', $entry->{signature});
-        _verify_jws_entry(@$candidate, $part, \%args);
-        1;
-      };
-      $valid &&= _verify_header($header, $args{verify_typ}, $general);
-      croak "JWS: signature verification failed" if !$valid && $policy eq 'all';
-      next unless $valid;
-      delete $required{$kid} if $policy eq 'required';
-    }
-    push @verified, $header;
-    last if $policy eq 'any' || ($policy eq 'required' && !%required);
   }
-  croak "JWS: required signatures missing or invalid" if %required;
-  croak "JWS: no matching valid signature" unless @verified;
 
   $payload = $unencoded ? $part : decode_b64u($part) unless $detached;
   croak "JWS: invalid payload part" unless defined $payload;
   $payload = _payload_unzip($payload, $zip) if $zip;
   # Standalone JWS callers need the original octets unless they request JSON.
-  $args{decode_payload} = 0 if ($unencoded || $detached) && !defined $args{decode_payload};
-  $payload = _payload_dec($payload, $args{decode_payload});
-  _verify_claims($payload, %args);
-  _verify_header($verified[0], $args{verify_typ}) unless $general;
-  return ($policy eq 'any' ? $verified[0] : \@verified, $payload);
+  $args->{decode_payload} = 0 if ($unencoded || $detached) && !defined $args->{decode_payload};
+  $payload = _payload_dec($payload, $args->{decode_payload});
+  _verify_claims($payload, $args);
+  _verify_header($header, $args->{verify_typ}) if !$general && defined $args->{verify_typ};
+  return ($header, $payload);
 }
 
 sub _check_general_args {
@@ -1415,7 +1528,7 @@ sub _check_general_args {
     my $alg = $entry->{alg};
     croak "JWT: missing 'alg' in '$name'" unless defined $alg && !ref($alg);
     croak "JWT: unexpected alg '$alg' in '$name'"
-      unless $jws ? $alg =~ /\A$JWS_ALG\z/ : $JWE_ALG{$alg};
+      unless $jws ? $JWS_ALG{$alg} : $JWE_ALG{$alg};
     croak "JWE: '$alg' requires a single recipient"
       if !$jws && @$entries > 1 && ($alg eq 'dir' || $alg eq 'ECDH-ES');
   }
@@ -1428,35 +1541,36 @@ sub encode_jwt {
   my $ser = $args{serialization};
   if ($ser eq 'general') {
     _check_general_args(\%args);
-    return _encode_jws(%args) if exists $args{signatures};
+    return _encode_jws(\%args) if exists $args{signatures};
   }
   else {
     croak "JWT: 'signatures' and 'recipients' require general serialization"
       if exists $args{signatures} || exists $args{recipients};
     croak "JWT: missing 'alg'" unless $args{alg};
-    my $jws = $args{alg} eq 'none' || $args{alg} =~ /\A$JWS_ALG\z/;
+    my $jws = $args{alg} eq 'none' || $JWS_ALG{$args{alg}};
     croak "JWT: unexpected alg '$args{alg}'" unless $jws || $JWE_ALG{$args{alg}};
     if ($ser eq 'compact') {
-      my @invalid = $jws ? 'unprotected_headers' : qw(unprotected_headers shared_unprotected_headers aad);
-      for my $name (@invalid) {
-        croak "JWT: cannot use '$name' with compact serialization" if defined $args{$name};
+      croak "JWT: cannot use 'unprotected_headers' with compact serialization" if defined $args{unprotected_headers};
+      unless ($jws) {
+        croak "JWT: cannot use 'shared_unprotected_headers' with compact serialization" if defined $args{shared_unprotected_headers};
+        croak "JWT: cannot use 'aad' with compact serialization" if defined $args{aad};
       }
     }
     elsif ($ser ne 'flattened') {
       my $what = $jws ? 'JWS' : 'JWE';
       croak "JWT: unsupported $what serialization '$ser'";
     }
-    return _encode_jws(%args) if $jws;
+    return _encode_jws(\%args) if $jws;
   }
   croak "JWE: detached and unencoded payloads require JWS" if $args{detached} || $args{unencoded_payload};
-  return _encode_jwe(%args);
+  return _encode_jwe(\%args);
 }
 
 sub _decode_json {
-  my ($token, %args) = @_;
+  my ($token, $args) = @_;
   my $jws = exists $token->{signatures};
   my $jwe = exists $token->{recipients};
-  my $general = ($args{serialization} || '') eq 'general' || exists $args{verify_signatures};
+  my $general = ($args->{serialization} || '') eq 'general' || exists $args->{verify_signatures};
   if ($jws || $jwe) {
     croak "JWT: General JSON requires explicit opt-in" unless $general;
     croak "JWT: ambiguous General JSON serialization" if $jws && $jwe;
@@ -1473,12 +1587,12 @@ sub _decode_json {
   if ($jws || exists $token->{payload} || exists $token->{signature}) {
     unless ($jws) {
       _prepare_json_headers('JWS', $token, 'header');
-      croak "JWS: invalid 'signature'" if !$args{ignore_signature} && (!defined $token->{signature} || ref $token->{signature});
+      croak "JWS: invalid 'signature'" if !$args->{ignore_signature} && (!defined $token->{signature} || ref $token->{signature});
     }
     if (exists $token->{payload}) {
-      croak "JWS: detached_payload conflicts with inline payload" if exists $args{detached_payload};
+      croak "JWS: detached_payload conflicts with inline payload" if exists $args->{detached_payload};
       croak "JWS: invalid 'payload'" unless _is_json_string($token->{payload});
-      if ($args{unencoded_payload}) {
+      if ($args->{unencoded_payload}) {
         _check_jws_text($token->{payload});
         utf8::encode($token->{payload});
       }
@@ -1486,15 +1600,15 @@ sub _decode_json {
         _check_b64u('payload', $token->{payload});
       }
     }
-    elsif (!exists $args{detached_payload}) {
+    elsif (!exists $args->{detached_payload}) {
       croak "JWS: missing detached_payload";
     }
-    return _decode_jws($token, %args);
+    return _decode_jws($args, @$token{qw(protected payload signature header signatures)});
   }
   if ($jwe || defined $token->{ciphertext}) {
-    croak "JWE: verify_signatures requires General JWS" if exists $args{verify_signatures};
+    croak "JWE: verify_signatures requires General JWS" if exists $args->{verify_signatures};
     _prepare_json_headers('JWE', $token, 'header', 'unprotected') unless $jwe;
-    return _decode_jwe($token, %args);
+    return _decode_jwe($args, $token);
   }
   croak "JWT: unsupported JWS/JWT JSON Serialization";
 }
@@ -1504,14 +1618,16 @@ sub decode_jwt {
   my ($header, $payload);
   croak "JWT: missing token" unless $args{token};
   croak "JWS: use 'detached_payload' to decode a detached payload" if exists $args{detached};
-  my $token_re = $args{tolerate_padding} ? $TOKEN_RE_PADDING : $TOKEN_RE_STRICT;
-  $token_re = $JWS_UNENCODED_RE if $args{unencoded_payload};
-  if ($args{token} =~ $token_re) {
+  # Match the default format directly. JWE can have an empty fourth
+  # segment (ciphertext), but that segment cannot consist of padding.
+  if ($args{unencoded_payload} ? $args{token} =~ $JWS_UNENCODED_RE
+    : $args{tolerate_padding}  ? $args{token} =~ $TOKEN_RE_PADDING
+    : $args{token} =~ /^([a-zA-Z0-9_-]+)=*\.([a-zA-Z0-9_-]*)=*\.([a-zA-Z0-9_-]*)=*
+                         (?:\.(?!=)([a-zA-Z0-9_-]*)=*\.([a-zA-Z0-9_-]+)=*)?$/x) {
     croak "JWT: expected General JSON serialization"
       if ($args{serialization} || '') eq 'general' || exists $args{verify_signatures};
     if (defined($5) && length($5) > 0) {
-      ($header, $payload) = _decode_jwe({ protected => $1, encrypted_key => $2, iv => $3,
-                                         ciphertext => $4, tag => $5, header => {}, unprotected => {} }, %args);
+      ($header, $payload) = _decode_jwe(\%args, undef, $1, $2, $3, $4, $5);
     }
     else {
       my ($protected, $part, $sig) = ($1, $2, $3);
@@ -1521,12 +1637,11 @@ sub decode_jwt {
         $protected =~ s/=+\z//;
         $sig =~ s/=+\z//;
       }
-      ($header, $payload) = _decode_jws({ protected => $protected, payload => $part,
-                                         signature => $sig, header => {} }, %args);
+      ($header, $payload) = _decode_jws(\%args, $protected, $part, $sig);
     }
   }
   elsif ($args{token} =~ /^\s*\{.*?\}\s*$/s) {
-    ($header, $payload) = _decode_json(decode_json($args{token}), %args);
+    ($header, $payload) = _decode_json(decode_json($args{token}), \%args);
   }
   else {
     croak "JWT: invalid token format";
