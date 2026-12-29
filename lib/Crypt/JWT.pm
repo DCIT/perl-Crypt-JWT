@@ -36,9 +36,9 @@ our $MAX_INFLATED_SIZE  = 10 * 1024 * 1024;  # max accepted size of payload afte
 our $MIN_HMAC_KEY_LEN   = 4;                 # minimum HMAC key length (bytes) for HS256/HS384/HS512
 our $MIN_RSA_BITS       = 2048;              # minimum RSA modulus size (bits) for RS*/PS*/RSA-OAEP*/RSA1_5
 
-# Compact-serialization token shape; precompiled to avoid rebuilding per decode_jwt() call.
-my $TOKEN_RE_STRICT  = qr/^([a-zA-Z0-9_-]+)=*\.([a-zA-Z0-9_-]*)=*\.([a-zA-Z0-9_-]*)=*(?:\.([a-zA-Z0-9_-]+)=*\.([a-zA-Z0-9_-]+)=*)?$/;
-my $TOKEN_RE_PADDING = qr/^([a-zA-Z0-9_-]+=*)\.([a-zA-Z0-9_-]*=*)\.([a-zA-Z0-9_-]*=*)(?:\.([a-zA-Z0-9_-]+=*)\.([a-zA-Z0-9_-]+=*))?$/;
+# Compact JWE can have empty ciphertext (fourth segment). Reject padding alone.
+my $TOKEN_RE_STRICT  = qr/^([a-zA-Z0-9_-]+)=*\.([a-zA-Z0-9_-]*)=*\.([a-zA-Z0-9_-]*)=*(?:\.(?!=)([a-zA-Z0-9_-]*)=*\.([a-zA-Z0-9_-]+)=*)?$/;
+my $TOKEN_RE_PADDING = qr/^([a-zA-Z0-9_-]+=*)\.([a-zA-Z0-9_-]*=*)\.([a-zA-Z0-9_-]*=*)(?:\.(?!=)([a-zA-Z0-9_-]*=*)\.([a-zA-Z0-9_-]+=*))?$/;
 
 # JWS: https://tools.ietf.org/html/rfc7515
 # JWE: https://tools.ietf.org/html/rfc7516
@@ -173,7 +173,7 @@ sub _kid_lookup {
     croak "JWT: kid_keys mixes symmetric (oct) and asymmetric keys" if $has_oct && $has_asym;
 
     for (@keys) {
-      if ($_->{kid} && $_->{kty} && $_->{kid} eq $kid) {
+      if (defined $_->{kid} && $_->{kty} && $_->{kid} eq $kid) {
         $found = $_;
         last;
       }
@@ -556,7 +556,11 @@ sub _encrypt_jwe_cek {
   elsif ($alg =~ /^PBES2-HS(512|384|256)\+A(128|192|256)KW$/) {
     my $len = looks_like_number($hdr->{p2s}) && $hdr->{p2s} >= 8 && $hdr->{p2s} <= 9999 ? $hdr->{p2s} : 16;
     my $salt = random_bytes($len);
-    my $iter = looks_like_number($hdr->{p2c}) ? $hdr->{p2c} : 5000;
+    # RFC 7518 section 4.8.1.2 requires a JSON integer. CryptX takes a signed int.
+    my $iter = defined $hdr->{p2c} ? $hdr->{p2c} : 5000;
+    croak "JWE: invalid p2c" unless looks_like_number($iter) && $iter >= 1
+                                && $iter <= 0x7fffffff && $iter == int($iter);
+    $iter = int($iter);
     $ecek = pbes2_key_wrap(_prepare_oct_key($key), $cek, $alg, $salt, $iter);
     $hdr->{p2s} = encode_b64u($salt);
     $hdr->{p2c} = $iter;
@@ -728,7 +732,8 @@ sub _encode_jwe {
   # encode header
   my $json_header = encode_json($header);
   my $b64u_header = encode_b64u($json_header);
-  my $b64u_aad    = defined $args{aad} ? encode_b64u($args{aad}) : undef;
+  # Omit empty AAD before computing the tag (RFC 7516 section 7.2.1).
+  my $b64u_aad    = defined $args{aad} && length $args{aad} ? encode_b64u($args{aad}) : undef;
   # encrypt payload
   my ($ct, $iv, $tag) = _encrypt_jwe_payload($cek, $enc, $b64u_header, $b64u_aad, $payload);
   # return token parts
@@ -749,7 +754,7 @@ sub _decode_jwe {
   my $tag    = decode_b64u($b64u_tag);
   croak "JWE: invalid header part" if $b64u_header && !$header;
   croak "JWE: invalid ecek part"   if $b64u_ecek   && !$ecek;
-  croak "JWE: invalid ct part"     if $b64u_ct     && !$ct;
+  croak "JWE: invalid ct part"     unless defined $ct;
   croak "JWE: invalid iv part"     if $b64u_iv     && !$iv;
   croak "JWE: invalid tag part"    if $b64u_tag    && !$tag;
 
@@ -934,7 +939,7 @@ sub _decode_jws {
     }
   }
   my $payload = decode_b64u($b64u_payload);
-  croak "JWS: invalid payload part" if $b64u_payload && !$payload;
+  croak "JWS: invalid payload part" unless defined $payload;
   $payload = _payload_unzip($payload, $header->{zip}) if $header->{zip};
   $payload = _payload_dec($payload, $args{decode_payload});
   _verify_claims($payload, %args); # croaks on error
@@ -1023,7 +1028,7 @@ sub decode_jwt {
       # Flattened JWS JSON Serialization
       ($header, $payload) = _decode_jws($hash->{protected}, $hash->{payload}, $hash->{signature}, $hash->{header}, %args);
     }
-    elsif ($hash->{ciphertext} && $hash->{protected}) {
+    elsif (defined $hash->{ciphertext} && $hash->{protected}) {
       # Flattened JWE JSON Serialization
       $hash->{encrypted_key} = '' unless exists $hash->{encrypted_key};
       for my $name (qw(header unprotected)) {
@@ -1753,6 +1758,9 @@ iteration count (p2c) via C<extra_headers> like this:
  my $token = encode_jwt(payload=>$p, key=>$k, alg=>'PBES2-HS512+A256KW', extra_headers=>{p2c=>8000, p2s=>32});
  #NOTE: handling of p2s header is a special case, in the end it is replaced with the generated salt
 
+C<p2c> must be a positive integer and defaults to 5000. C<encode_jwt> writes it
+as a JSON number even when supplied as a numeric string.
+
 You can also use this to specify a C<kid> value (see L</kid_keys>):
 
  my $token = encode_jwt(payload=>$p, key=>$k, alg=>'RS256', extra_headers=>{kid=>'key1'});
@@ -1769,9 +1777,8 @@ Not available for C<compact> serialization.
 
 =item aad
 
-Additional Authenticated Data: a scalar of arbitrary bytes that is
-authenticated but not encrypted (JWE only).
-Not available for C<compact> serialization.
+Additional Authenticated Data is a scalar of arbitrary bytes for flattened JWE.
+It is authenticated but not encrypted. C<encode_jwt> omits C<aad> for an empty string.
 
 =item serialization
 

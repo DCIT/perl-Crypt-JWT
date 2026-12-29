@@ -644,6 +644,9 @@ Named arguments:
         my $token = encode_jwt(payload=>$p, key=>$k, alg=>'PBES2-HS512+A256KW', extra_headers=>{p2c=>8000, p2s=>32});
         #NOTE: handling of p2s header is a special case, in the end it is replaced with the generated salt
 
+    `p2c` must be a positive integer and defaults to 5000. `encode_jwt` writes it
+    as a JSON number even when supplied as a numeric string.
+
     You can also use this to specify a `kid` value (see ["kid\_keys"](#kid_keys)):
 
         my $token = encode_jwt(payload=>$p, key=>$k, alg=>'RS256', extra_headers=>{kid=>'key1'});
@@ -660,9 +663,8 @@ Named arguments:
 
 - aad
 
-    Additional Authenticated Data: a scalar of arbitrary bytes that is
-    authenticated but not encrypted (JWE only).
-    Not available for `compact` serialization.
+    Additional Authenticated Data is a scalar of arbitrary bytes for flattened JWE.
+    It is authenticated but not encrypted. `encode_jwt` omits `aad` for an empty string.
 
 - serialization
 

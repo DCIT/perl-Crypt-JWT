@@ -4,6 +4,11 @@ Changes for Crypt-JWT distribution
         - fix #47 encode_jwt emits the ECDH-ES* epk header as a JSON object (RFC 7518 section 4.6.1.1).
         - fix: encode_jwt omits encrypted_key for dir and ECDH-ES in flattened JWE (RFC 7516 section 7.2).
         - fix: decode_jwt accepts flattened JWE when header, unprotected or both are missing.
+        - fix: decode_jwt accepts empty AES-GCM ciphertext in compact and flattened JWE.
+        - fix: decode_jwt accepts a single ASCII '0' as JWS payload or JWE ciphertext.
+        - fix: encode_jwt omits empty aad in flattened JWE.
+        - fix: encode_jwt validates PBES2 p2c and emits it as a JSON integer.
+        - fix: kid_keys lookup accepts '0' and the empty string as key IDs.
 
 0.039   2026-12-18
         - fix: RSA1_5 decryption no longer reveals padding errors (RFC 7516 section 11.5)
