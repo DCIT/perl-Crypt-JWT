@@ -296,7 +296,12 @@ Named arguments:
 
     `0` (default) - ignore `jwk` header value when validating JWS signature
 
-    Enabling `key_from_jwk_header` requires a valid RSA/ECDSA public key in the `jwk` parameter of the protected header.
+    The protected `jwk` header must contain an RSA, ECDSA or Ed25519 public key.
+    **Since: 0.040** an Ed25519 JWK (`kty=OKP`, `crv=Ed25519`) can verify
+    both `Ed25519` and `EdDSA` signatures.
+
+    The sender supplies the embedded key. Verify that the key belongs to the
+    expected signer before trusting the claims ([RFC 7515 section 10.3](https://www.rfc-editor.org/rfc/rfc7515.html#section-10.3)).
 
 - allow\_none
 

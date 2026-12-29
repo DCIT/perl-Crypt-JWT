@@ -267,6 +267,21 @@ like($@, qr/JWS: invalid 'signature'/, 'JWS rejects a null signature');
 my $embedded = { %$jws, header => {alg => 'HS256', jwk => $hs_keys->{keys}[0]} };
 eval { decode_jwt(token => encode_json($embedded), key_from_jwk_header => 1) };
 like($@, qr/JWS: jwk header does not contain a key/, 'JWS ignores unprotected embedded keys');
+
+# jose 6.3.1 with an embedded Ed25519 public JWK. The EdDSA fixture
+# also includes alg, use and key_ops on the key.
+for my $case (
+  ['Ed25519', 'eyJhbGciOiJFZDI1NTE5IiwiandrIjp7ImNydiI6IkVkMjU1MTkiLCJ4IjoiMW01eUNVQ2xYY2c5a2FocTk1VkE1UThxUDhadGhlSms3czc1cnFuOGN1byIsImt0eSI6Ik9LUCJ9fQ.dGVzdA._gq7HQlQXmEf7ZO4tCdLWruP9QthcDEMXQMD5WIeK2EkLQIpuhbWTRcjCaHUzo0enTPDGiabZkajuLat7gB3DQ'],
+  ['EdDSA', 'eyJhbGciOiJFZERTQSIsImp3ayI6eyJjcnYiOiJFZDI1NTE5IiwieCI6IjFtNXlDVUNsWGNnOWthaHE5NVZBNVE4cVA4WnRoZUprN3M3NXJxbjhjdW8iLCJrdHkiOiJPS1AiLCJhbGciOiJFZERTQSIsInVzZSI6InNpZyIsImtleV9vcHMiOlsidmVyaWZ5Il19fQ.dGVzdA.t2USRvB6-M9GwvXDtjf-K33Q9DEC4eXz7jF2dI7Y4m_etK4EStrwxCseeD3fSeh4riqgtcVRNzunTukliM7nBw'],
+) {
+  my ($alg, $compact) = @$case;
+  my %token;
+  @token{qw(protected payload signature)} = split /\./, $compact;
+  my %opts = (accepted_alg => $alg, key_from_jwk_header => 1);
+  check_payload("$alg compact embedded public JWK", 'test', token => $compact, %opts);
+  check_payload("$alg flattened embedded public JWK", 'test', token => encode_json(\%token), %opts);
+}
+
 eval { decode_jwt(token => encode_json({%$jwe, unprotected => {zip => 'DEF'}}), key => $key) };
 like($@, qr/JWE: 'zip' must be protected/, 'JWE rejects unprotected compression');
 

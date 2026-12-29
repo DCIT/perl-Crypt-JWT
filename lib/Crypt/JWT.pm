@@ -251,9 +251,28 @@ sub _add_claims {
   $payload->{jti} = Crypt::Misc::random_v4uuid() if $args{auto_jti};
 }
 
+sub _jwk_from_header {
+  my ($protected, $alg) = @_;
+  my $jwk = $protected->{jwk};
+  croak "JWS: jwk header does not contain a key" unless ref($jwk) eq 'HASH' && defined $jwk->{kty};
+  croak "JWS: jwk header must be a public key" if grep { exists $jwk->{$_} } qw(d p q dp dq qi oth);
+
+  return $jwk if $jwk->{kty} eq 'RSA' && $alg =~ /\A(?:RS|PS)(?:256|384|512)\z/;
+  return $jwk if $jwk->{kty} eq 'EC'  && $alg =~ /\AES(?:256|256K|384|512)\z/;
+  if ($jwk->{kty} eq 'OKP' && ($alg eq 'Ed25519' || $alg eq 'EdDSA')) {
+    # The 32-byte Ed25519 public key is encoded as 43 unpadded base64url characters.
+    my $x = $jwk->{x};
+    croak "JWS: invalid Ed25519 public key in jwk header"
+      unless ($jwk->{crv} || '') eq 'Ed25519' && defined $x && !ref($x)
+          && $x =~ /\A[A-Za-z0-9_-]{43}\z/ && encode_b64u(decode_b64u($x)) eq $x;
+    return $jwk;
+  }
+  croak "JWS: unsupported jwk header for alg '$alg'";
+}
+
 sub _check_jwk_constraints {
   # RFC 7517 sections 4.2/4.3/4.4: enforce JWK metadata when the key is supplied as
-  # a JWK hash (either via 'key' directly or resolved via 'kid_keys'). For
+  # a JWK hash via 'key', 'kid_keys' or the protected 'jwk' header. For
   # non-JWK key forms (Crypt::PK::* objects, scalar refs, bare HMAC scalars)
   # there is no metadata to consult and we silently skip.
   my ($key, $alg, $what) = @_;   # $what is 'JWS' or 'JWE'
@@ -1002,14 +1021,7 @@ sub _decode_jws {
         $key = $k;
       }
       elsif ($args{key_from_jwk_header}) {
-        # BEWARE: stricter approach since 0.023
-        # - header 'jwk' is by default ignored (unless given: key_from_jwk_header => 1)
-        # - only RSA/ECDSA public keys are accepted
-        my $k = $protected->{jwk};
-        croak "JWS: jwk header does not contain a key" if !defined $k || ref($k) ne 'HASH' || !defined $k->{kty};
-        croak "JWS: jwk header allowed only for RSA/ECDSA" if $alg !~ /^(RS|PS|ES)/ || $k->{kty} !~ /^(RSA|EC)$/;
-        croak "JWS: jwk header must be a public key" if $k->{d} || $k->{p} || $k->{q} || $k->{dp} || $k->{dq} || $k->{qi};
-        $key = $k;
+        $key = _jwk_from_header($protected, $alg);
       }
       croak "JWS: missing key" if !defined $key;
       _check_jwk_constraints($key, $alg, 'JWS');
@@ -1454,7 +1466,12 @@ C<1> - use C<jwk> header value for validating JWS signature if neither C<key> no
 
 C<0> (default) - ignore C<jwk> header value when validating JWS signature
 
-Enabling C<key_from_jwk_header> requires a valid RSA/ECDSA public key in the C<jwk> parameter of the protected header.
+The protected C<jwk> header must contain an RSA, ECDSA or Ed25519 public key.
+B<Since: 0.040> an Ed25519 JWK (C<kty=OKP>, C<crv=Ed25519>) can verify
+both C<Ed25519> and C<EdDSA> signatures.
+
+The sender supplies the embedded key. Verify that the key belongs to the
+expected signer before trusting the claims (L<RFC 7515 section 10.3|https://www.rfc-editor.org/rfc/rfc7515.html#section-10.3>).
 
 =item allow_none
 

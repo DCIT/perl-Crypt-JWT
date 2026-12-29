@@ -77,6 +77,40 @@ my $ed25519 = Crypt::PK::Ed25519->new({ kty=>'OKP', crv=>'Ed25519', # RFC 8037 A
 my $ed25519_pub = Crypt::PK::Ed25519->new(\$ed25519->export_key_pem('public'));
 test_curve('Ed25519', $ed25519, $ed25519_pub, 64);
 
+# Embedded keys are opt-in and must come from the protected header.
+{
+  my $pub = $ed25519_pub->export_key_jwk('public', 1);
+  my %sign = (alg => 'EdDSA', key => $ed25519, payload => $payload);
+  my %verify = (key_from_jwk_header => 1);
+  my $token = encode_jwt(%sign, extra_headers => {jwk => $pub});
+  is(failure(token => $token), 'JWS: missing key', 'embedded Ed25519 key ignored by default');
+  like(failure(%verify, token => $token, accepted_alg => 'Ed25519'), qr/not accepted_alg/, 'honor accepted_alg');
+  like(failure(%verify, token => $token, kid_keys => {keys => []}), qr/kid_keys lookup failed/, 'no fallback after kid_keys');
+  my $other = Crypt::PK::Ed25519->new->generate_key->export_key_jwk('public', 1);
+  is(failure(%verify, token => $token, key => $other), 'JWS: invalid signature', 'explicit key takes priority');
+  my $flat = encode_jwt(%sign, serialization => 'flattened', unprotected_headers => {jwk => $pub});
+  like(failure(%verify, token => $flat), qr/jwk header does not contain a key/, 'ignore unprotected Ed25519 key');
+  my $hmac = encode_jwt(alg => 'HS256', key => 'k' x 32, payload => $payload, extra_headers => {jwk => $pub});
+  like(failure(%verify, token => $hmac), qr/unsupported jwk header/, 'reject Ed25519 key for HMAC');
+
+  for my $case (
+    ['private key', $ed25519->export_key_jwk('private', 1), qr/must be a public key/],
+    ['null d',      {%$pub, d => undef},          qr/must be a public key/],
+    ['X25519',      {%$pub, crv => 'X25519'},     qr/jwk header/],
+    ['missing x',   {kty => 'OKP', crv => 'Ed25519'}, qr/jwk header/],
+    ['short x',     {%$pub, x => 'AA'},           qr/jwk header/],
+    ['padded x',    {%$pub, x => $pub->{x}.'='},  qr/jwk header/],
+    ['wrong alg',   {%$pub, alg => 'ES256'},      qr/does not match token alg/],
+    ['wrong use',   {%$pub, use => 'enc'},        qr/does not allow sig/],
+    ['wrong ops',   {%$pub, key_ops => ['sign']}, qr/does not include/],
+    ['wrong key',   $other,                       qr/invalid signature/],
+  ) {
+    my ($label, $jwk, $error) = @$case;
+    my $bad = encode_jwt(%sign, extra_headers => {jwk => $jwk});
+    like(failure(%verify, token => $bad), $error, "reject embedded Ed25519 JWK with $label");
+  }
+}
+
 # Ed25519 is deterministic - same signing as EdDSA, only the header differs
 {
   my $token = encode_jwt(key=>$ed25519, alg=>'Ed25519', payload=>$payload);
@@ -93,6 +127,10 @@ ok(!eval { encode_jwt(key=>$ed25519->export_key_jwk('private', 1), alg=>'Ed448',
   my $ed448 = Crypt::PK::Ed448->new->generate_key;
   my $ed448_pub = Crypt::PK::Ed448->new(\$ed448->export_key_pem('public'));
   test_curve('Ed448', $ed448, $ed448_pub, 114);
+
+  my $embedded = encode_jwt(key => $ed448, alg => 'EdDSA', payload => $payload,
+                            extra_headers => {jwk => $ed448_pub->export_key_jwk('public', 1)});
+  like(failure(token => $embedded, key_from_jwk_header => 1), qr/jwk header/, 'embedded OKP keys are limited to Ed25519');
 
   # fully-specified alg vs. key of the other curve
   ok(!eval { encode_jwt(key=>$ed448, alg=>'Ed25519', payload=>$payload) }, "Ed25519: encode with Ed448 key");
