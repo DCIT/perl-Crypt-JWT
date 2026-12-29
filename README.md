@@ -1,26 +1,35 @@
 # NAME
 
-Crypt::JWT - JSON Web Token (JWT, JWS, JWE) as defined by RFC7519, RFC7515, RFC7516
+Crypt::JWT - JSON Web Token (JWT), JSON Web Signature (JWS) and JSON Web Encryption (JWE)
 
 # SYNOPSIS
 
-    # encoding
-    use Crypt::JWT qw(encode_jwt);
-    my $jws_token = encode_jwt(payload=>$data, alg=>'HS256', key=>'secret');
-    my $jwe_token = encode_jwt(payload=>$data, alg=>'PBES2-HS256+A128KW', enc=>'A128GCM', key=>'secret');
+    use Crypt::JWT qw(encode_jwt decode_jwt);
+    use Crypt::PRNG qw(random_bytes);
 
-    # decoding
-    use Crypt::JWT qw(decode_jwt);
-    my $data1 = decode_jwt(token=>$jws_token, key=>'secret');
-    my $data2 = decode_jwt(token=>$jwe_token, key=>'secret');
+    my $claims = { sub => 'alice' };
+
+    # Sign and verify a JWT with a shared key.
+    my $signing_key = random_bytes(32);
+    my $jws = encode_jwt(payload => $claims, alg => 'HS256', key => $signing_key);
+    my $verified = decode_jwt(token => $jws, key => $signing_key,
+                              accepted_alg => 'HS256');
+
+    # Encrypt and decrypt a JWT with a separate shared key.
+    my $encryption_key = random_bytes(32);
+    my $jwe = encode_jwt(payload => $claims, alg => 'dir', enc => 'A256GCM',
+                         key => $encryption_key);
+    my $decrypted = decode_jwt(token => $jwe, key => $encryption_key,
+                               accepted_alg => 'dir', accepted_enc => 'A256GCM');
 
 # DESCRIPTION
 
-Implements **JSON Web Token (JWT)** - [https://tools.ietf.org/html/rfc7519](https://tools.ietf.org/html/rfc7519).
-The implementation covers not only **JSON Web Signature (JWS)** - [https://tools.ietf.org/html/rfc7515](https://tools.ietf.org/html/rfc7515),
-but also **JSON Web Encryption (JWE)** - [https://tools.ietf.org/html/rfc7516](https://tools.ietf.org/html/rfc7516).
-
-The module implements all algorithms defined in [https://tools.ietf.org/html/rfc7518](https://tools.ietf.org/html/rfc7518) - **JSON Web Algorithms (JWA)**.
+Crypt::JWT encodes and decodes [JSON Web Tokens (JWT)](https://www.rfc-editor.org/rfc/rfc7519.html)
+using [JSON Web Signature (JWS)](https://www.rfc-editor.org/rfc/rfc7515.html)
+or [JSON Web Encryption (JWE)](https://www.rfc-editor.org/rfc/rfc7516.html).
+It implements the algorithms in [JSON Web Algorithms (JWA)](https://www.rfc-editor.org/rfc/rfc7518.html)
+and additional algorithms listed under [encode\_jwt](#encode_jwt).
+Crypt::JWT requires [CryptX](https://metacpan.org/pod/CryptX) version 0.089 or later.
 
 This module supports compact, flattened JSON and General JSON serialization
 for JWS and JWE. General JSON supports multiple signatures on one payload
@@ -28,9 +37,11 @@ or multiple recipients of one encrypted message. JWTs as defined by
 [RFC 7519 section 3](https://www.rfc-editor.org/rfc/rfc7519.html#section-3)
 use compact serialization.
 
-For each JSON signature or recipient, a header parameter name may appear in only one
-of `protected`, `header` or (for JWE) `unprotected`. Both `encode_jwt`
-and `decode_jwt` reject duplicate names even when the values are identical.
+In JSON serialization, `protected` contains a base64url-encoded JSON
+object. `header` and the shared JWE `unprotected` member are JSON objects.
+Omit unused headers. For each signature or recipient, a parameter name may
+appear in only one of these locations. Both `encode_jwt` and `decode_jwt`
+reject overlapping names even when the values are identical.
 
 JWTs require base64url-encoded payloads as specified in
 [RFC 7797 section 7](https://www.rfc-editor.org/rfc/rfc7797.html#section-7).
@@ -58,255 +69,110 @@ Or all of them at once:
 
 ## decode\_jwt
 
-    my $data              = decode_jwt(%named_args);
-    my ($header, $data)   = decode_jwt(%named_args, decode_header=>1);
+    my $payload = decode_jwt(%named_args);
+    my ($header, $data) = decode_jwt(%named_args, decode_header => 1);
 
-Returns the decoded payload (in scalar context) or the decoded header
-followed by the decoded payload (when `decode_header => 1`). Croaks
-on any verification, decryption, or claim-check failure.
+Returns the payload. With `decode_header => 1`, use list context to
+receive the header and payload. The function croaks if the message is
+malformed, the verification policy fails, no recipient can decrypt the
+message, or a requested claim check fails.
+
+Claim checks operate on a decoded JSON object (a Perl hash reference).
+By default, `decode_jwt` checks `exp` and `nbf` when present and ignores
+`iat`. Use `verify_exp => 1` to require an expiration time.
 
 [RFC 7519 sections 4.1.4-4.1.6](https://www.rfc-editor.org/rfc/rfc7519.html#section-4.1.4)
-require JSON numbers for `exp`, `nbf` and `iat`. For backward compatibility,
-`decode_jwt` also accepts quoted non-negative decimal timestamps such as
-`"1700000000"` and `"1700000000.5"`. It treats JSON `null` as an absent
-claim, so validation succeeds for an optional timestamp and fails for a
-required one.
+require `exp`, `nbf` and `iat` to be JSON numbers representing seconds
+since the Unix epoch (NumericDate). Fractional seconds are allowed.
+**Since: 0.040** Negative numbers and scientific notation are also accepted.
+For backward compatibility, `decode_jwt` accepts quoted non-negative decimal
+timestamps such as `"1700000000"` and `"1700000000.5"`. Quoted values
+cannot contain a sign, an exponent or extra leading zeros. JSON `null`
+counts as an absent claim, so validation succeeds for an optional timestamp
+and fails for a required one.
 
 Named arguments:
 
 - token
 
-    Mandatory. The serialized JWS or JWE token as a string. By default, compact
-    (`.`-separated, 3 segments for JWS / 5 for JWE) and flattened JSON
-    serializations are accepted. To require General JSON, pass
-    `serialization => 'general'`. To require General JWS specifically,
-    pass ["verify\_signatures"](#verify_signatures). Either option rejects compact and flattened input.
+    Mandatory. Pass the serialized JWS or JWE as a string. By default,
+    `decode_jwt` accepts compact tokens (three segments for JWS, five for JWE)
+    and flattened JSON.
 
-    JSON JWS and JWE can omit `protected` when the unprotected headers
+    JSON JWS and JWE may omit `protected` when the unprotected headers
     supply the required parameters. A JSON JWS can carry `alg` in `header`
-    even when `protected` is present. Use ["accepted\_alg"](#accepted_alg) to restrict the
-    algorithms you accept. The JWE `zip` parameter must appear in `protected`.
+    even when `protected` is present. In JSON JWE, `header`, `unprotected`
+    or both may be absent. The JWE `zip` parameter must be protected.
 
-        ### JWS compact (3 segments)
-        $t = "eyJhbGciOiJIUzI1NiJ9.dGVzdA.ujBihtLSr66CEWqN74SpLUkv28lra_CeHnxLmLNp4Jo";
-        my $data = decode_jwt(token=>$t, key=>$k);
+    An empty JWS payload and empty AES-GCM ciphertext are valid. Both fields
+    can also contain the single byte `0x30` (ASCII `0`) before base64url
+    encoding. Use `decode_payload => 0` to preserve the payload bytes.
 
-        ### JWE compact (5 segments)
-        $t = "eyJlbmMiOiJBMTI4R0NNIiwiYWxnIjoiQTEyOEtXIn0.UusxEbzhGkORxTRq0xkFKhvzPrXb9smw.VGfOuq0Fxt6TsdqLZUpnxw.JajIQQ.pkKZ7MHS0XjyGmRsqgom6w";
-        my $data = decode_jwt(token=>$t, key=>$k);
+- serialization
+
+    **Since: 0.040** Set `serialization => 'general'` to require General
+    JSON JWS or JWE. Set `verify_signatures` to require General JWS specifically.
+    Either option rejects compact and flattened input. Otherwise, the decoder
+    accepts both compact and flattened input and rejects General JSON. Setting
+    `serialization` to `'compact'` or `'flattened'` does not restrict
+    decoding to that format.
 
 - key
 
-    A key used for token decryption (JWE) or token signature validation (JWS).
-    The value depends on the `alg` token header value.
+    Supply a trusted key to verify a JWS or decrypt a JWE. Use the signer's
+    public key for asymmetric signatures and the recipient's private key for
+    asymmetric encryption. See [Key formats](#key-formats) for symmetric keys, JWKs, PEM,
+    DER and supported key objects.
 
-    **Since: 0.038** **SECURITY:** how the `key` argument is shaped matters.
+    **Since: 0.038** A bare string is always treated as a symmetric key.
+    Pass public keys by reference or as key objects. Always set `accepted_alg`
+    to prevent a token from selecting an unintended algorithm. For JWE,
+    also set `accepted_enc`.
 
-    - A bare scalar (e.g. `'secret'`) is always interpreted as a raw octet
-    string (HMAC secret, AES key, etc.).
-    - PEM, DER, and JWK-JSON key material **must** be passed as a SCALAR ref
-    (`\$pem`) or as an appropriate key object - never as a bare string.
-    - If a public-key string is mistakenly passed as a bare scalar and
-    `accepted_alg` is not set, an attacker who flips the token's `alg` to
-    `HS*` can forge a signature using the public-key bytes as the HMAC
-    secret (the so-called "alg confusion" attack).
-    - For defense in depth, **always** pin the algorithm with `accepted_alg`.
-
-    Overview of supported keys:
-
-        JWS alg header      key value
-        ------------------  ----------------------------------
-        none                no key required
-        HS256               string (raw octets) of any length (or perl HASH ref with JWK, kty=>'oct')
-        HS384               same as HS256
-        HS512               same as HS256
-        RS256               public RSA key, perl HASH ref with JWK key structure,
-                            a reference to SCALAR string with PEM or DER or JSON/JWK data,
-                            object: Crypt::PK::RSA, Crypt::OpenSSL::RSA, Crypt::X509 or Crypt::OpenSSL::X509
-        RS384               public RSA key, see RS256
-        RS512               public RSA key, see RS256
-        PS256               public RSA key, see RS256
-        PS384               public RSA key, see RS256
-        PS512               public RSA key, see RS256
-        ES256               public ECC key, perl HASH ref with JWK key structure,
-                            a reference to SCALAR string with PEM or DER or JSON/JWK data,
-                            an instance of Crypt::PK::ECC
-        ES256K              public ECC key, see ES256
-        ES384               public ECC key, see ES256
-        ES512               public ECC key, see ES256
-        Ed25519             public Ed25519 key
-        Ed448               public Ed448 key
-        EdDSA               public Ed25519 or Ed448 key
-
-        JWE alg header      key value
-        ------------------  ----------------------------------
-        dir                 string (raw octets) or perl HASH ref with JWK, kty=>'oct', length depends on 'enc' algorithm
-        A128KW              string (raw octets) 16 bytes (or perl HASH ref with JWK, kty=>'oct')
-        A192KW              string (raw octets) 24 bytes (or perl HASH ref with JWK, kty=>'oct')
-        A256KW              string (raw octets) 32 bytes (or perl HASH ref with JWK, kty=>'oct')
-        A128GCMKW           string (raw octets) 16 bytes (or perl HASH ref with JWK, kty=>'oct')
-        A192GCMKW           string (raw octets) 24 bytes (or perl HASH ref with JWK, kty=>'oct')
-        A256GCMKW           string (raw octets) 32 bytes (or perl HASH ref with JWK, kty=>'oct')
-        PBES2-HS256+A128KW  string (raw octets) of any length (or perl HASH ref with JWK, kty=>'oct')
-        PBES2-HS384+A192KW  string (raw octets) of any length (or perl HASH ref with JWK, kty=>'oct')
-        PBES2-HS512+A256KW  string (raw octets) of any length (or perl HASH ref with JWK, kty=>'oct')
-        RSA-OAEP            private RSA key, perl HASH ref with JWK key structure,
-                            a reference to SCALAR string with PEM or DER or JSON/JWK data,
-                            an instance of Crypt::PK::RSA or Crypt::OpenSSL::RSA
-        RSA-OAEP-256        private RSA key, see RSA-OAEP
-        RSA-OAEP-384        private RSA key, see RSA-OAEP
-        RSA-OAEP-512        private RSA key, see RSA-OAEP
-        RSA1_5              private RSA key, see RSA-OAEP
-        ECDH-ES             private ECC, X25519 or X448 key, perl HASH ref with JWK key structure,
-                            a reference to SCALAR string with PEM or DER or JSON/JWK data,
-                            an instance of Crypt::PK::ECC, Crypt::PK::X25519 or Crypt::PK::X448
-        ECDH-ES+A128KW      private key, see ECDH-ES
-        ECDH-ES+A192KW      private key, see ECDH-ES
-        ECDH-ES+A256KW      private key, see ECDH-ES
-
-    Example using the key from `jwk` token header:
-
-        my $data = decode_jwt(token=>$t, key_from_jwk_header=>1);
-        my ($header, $data) = decode_jwt(token=>$t, decode_header=>1, key_from_jwk_header=>1);
-
-    Examples with raw octet keys:
-
-        #string
-        my $data = decode_jwt(token=>$t, key=>'secretkey');
-        #binary key
-        my $data = decode_jwt(token=>$t, key=>pack("H*", "788A6E38F36B7596EF6A669E94"));
-        #perl HASH ref with JWK structure (key type 'oct')
-        my $data = decode_jwt(token=>$t, key=>{kty=>'oct', k=>"GawgguFyGrWKav7AX4VKUg"});
-
-    Examples with RSA keys:
-
-        my $pem_key_string = <<'EOF';
-        -----BEGIN PRIVATE KEY-----
-        MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQCoVm/Sl5r+Ofky
-        jioRSZK26GW6WyjyfWKddsSi13/NOtCn0rRErSF/u3QrgGMpWFqKohqbi1VVC+SZ
-        ...
-        8c1vm2YFafgdkSk9Qd1oU2Fv1aOQy4VovOFzJ3CcR+2r7cbRfcpLGnintHtp9yek
-        02p+d5g4OChfFNDhDtnIqjvY
-        -----END PRIVATE KEY-----
-        EOF
-
-        my $jwk_key_json_string = '{"kty":"RSA","n":"0vx7agoebG...L6tSoc_BJECP","e":"AQAB"}';
-
-        #a reference to SCALAR string with PEM or DER or JSON/JWK data,
-        my $data = decode_jwt(token=>$t, key=>\$pem_key_string);
-        my $data = decode_jwt(token=>$t, key=>\$der_key_string);
-        my $data = decode_jwt(token=>$t, key=>\$jwk_key_json_string);
-
-        #instance of Crypt::PK::RSA
-        my $data = decode_jwt(token=>$t, key=>Crypt::PK::RSA->new('keyfile.pem'));
-        my $data = decode_jwt(token=>$t, key=>Crypt::PK::RSA->new(\$pem_key_string));
-
-        #instance of Crypt::OpenSSL::RSA
-        my $data = decode_jwt(token=>$t, key=>Crypt::OpenSSL::RSA->new_private_key($pem_key_string));
-
-        #instance of Crypt::X509 (public key only)
-        my $data = decode_jwt(token=>$t, key=>Crypt::X509->new(cert=>$cert));
-
-        #instance of Crypt::OpenSSL::X509 (public key only)
-        my $data = decode_jwt(token=>$t, key=>Crypt::OpenSSL::X509->new_from_file('cert.pem'));
-        my $data = decode_jwt(token=>$t, key=>Crypt::OpenSSL::X509->new_from_string($cert));
-
-        #perl HASH ref with JWK structure (key type 'RSA')
-        my $rsa_priv = {
-          kty => "RSA",
-          n   => "0vx7agoebGcQSuuPiLJXZpt...eZu0fM4lFd2NcRwr3XPksINHaQ-G_xBniIqbw0Ls1jF44-csFCur-kEgU8awapJzKnqDKgw",
-          e   => "AQAB",
-          d   => "X4cTteJY_gn4FYPsXB8rdXi...FLN5EEaG6RoVH-HLKD9Mdx5ooGURknhnrRwUkC7h5fJLMWbFAKLWY2v7B6NqSzUvx0_YSf",
-          p   => "83i-7IvMGXoMXCskv73TKr8...Z27zvoj6pbUQyLPBQxtPnwD20-60eTmD2ujMt5PoMrm8RmNhVWtjjMmMjOpSicFHjXOuVI",
-          q   => "3dfOR9cuYq-0S-mkFLzgItg...q3hWeMuG0ouqnb3obLyuqjVZQ1dIrdgTnCdYzBcOW5r37AFXjift_NGiovonzhKpoVVS78",
-          dp  => "G4sPXkc6Ya9y8oJW9_ILj4...zi_H7TkS8x5SdX3oE0oiYwxIiemTAu0UOa5pgFGyJ4c8t2VF40XRugKTP8akhFo5tA77Qe",
-          dq  => "s9lAH9fggBsoFR8Oac2R_E...T2kGOhvIllTE1efA6huUvMfBcpn8lqW6vzzYY5SSF7pMd_agI3G8IbpBUb0JiraRNUfLhc",
-          qi  => "GyM_p6JrXySiz1toFgKbWV...4ypu9bMWx3QJBfm0FoYzUIZEVEcOqwmRN81oDAaaBk0KWGDjJHDdDmFW3AN7I-pux_mHZG",
-        };
-        my $data = decode_jwt(token=>$t, key=>$rsa_priv);
-
-    Examples with ECC keys:
-
-        my $pem_key_string = <<'EOF';
-        -----BEGIN EC PRIVATE KEY-----
-        MHcCAQEEIBG1c3z52T8XwMsahGVdOZWgKCQJfv+l7djuJjgetdbDoAoGCCqGSM49
-        AwEHoUQDQgAEoBUyo8CQAFPeYPvv78ylh5MwFZjTCLQeb042TjiMJxG+9DLFmRSM
-        lBQ9T/RsLLc+PmpB1+7yPAR+oR5gZn3kJQ==
-        -----END EC PRIVATE KEY-----
-        EOF
-
-        my $jwk_key_json_string = '{"kty":"EC","crv":"P-256","x":"MKB..7D4","y":"4Et..FyM"}';
-
-        #a reference to SCALAR string with PEM or DER or JSON/JWK data,
-        my $data = decode_jwt(token=>$t, key=>\$pem_key_string);
-        my $data = decode_jwt(token=>$t, key=>\$der_key_string);
-        my $data = decode_jwt(token=>$t, key=>\$jwk_key_json_string);
-
-        #instance of Crypt::PK::ECC
-        my $data = decode_jwt(token=>$t, key=>Crypt::PK::ECC->new('keyfile.pem'));
-        my $data = decode_jwt(token=>$t, key=>Crypt::PK::ECC->new(\$pem_key_string));
-
-        #perl HASH ref with JWK structure (key type 'EC')
-        my $ecc_priv = {
-          kty => "EC",
-          crv => "P-256",
-          x   => "MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4",
-          y   => "4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM",
-          d   => "870MB6gfuTJ4HtUnUvYMyJpr5eUZNP4Bk43bVdj3eAE",
-        };
-        my $data = decode_jwt(token=>$t, key=>$ecc_priv);
+    An explicit `key` takes precedence over `kid_keys`, which takes precedence
+    over `key_from_jwk_header`. A list of required signers in `verify_signatures`
+    requires `kid_keys` and forbids an explicit `key`.
 
 - keypass
 
-    Optional. When the `key` parameter is an encrypted private RSA or ECC
-    key (PEM/DER), this parameter holds the password used to decrypt it.
+    Optional password for an encrypted private key supplied by reference
+    (e.g. `key => \$pem`). Supported key formats depend on the
+    corresponding CryptX module.
 
 - kid\_keys
 
-    This parameter can be either a JWK Set JSON string (see RFC7517) or a perl HASH ref with JWK Set structure like this:
+    Supply a trusted [JWK Set](https://www.rfc-editor.org/rfc/rfc7517.html#section-5)
+    as a JSON string or hash reference. The `keys` array must contain objects.
+    Each key used for lookup needs a `kid`. Duplicate IDs and sets mixing
+    symmetric (`oct`) and asymmetric keys are rejected.
+    **Since: 0.040** Both `'0'` and the empty string are valid IDs.
 
-        my $keylist = {
-          keys => [
-            { kid=>"key1", kty=>"oct", k=>"GawgguFyGrWKav7AX4VKUg" },
-            { kid=>"key2", kty=>"oct", k=>"ulxLGy4XqhbpkR5ObGh1gX" },
-          ]
-        };
-        my $payload = decode_jwt(token=>$t, kid_keys=>$keylist);
+        use Crypt::JWT qw(encode_jwt decode_jwt);
+        use Crypt::PK::ECC;
 
-    You can use ["export\_key\_jwk" in Crypt::PK::RSA](https://metacpan.org/pod/Crypt%3A%3APK%3A%3ARSA#export_key_jwk) to generate a JWK for RSA:
+        my $private = Crypt::PK::ECC->new->generate_key('secp256r1');
+        my $public = $private->export_key_jwk('public', 1);
+        $public->{kid} = 'alice';
+        my $token = encode_jwt(payload => { sub => 'alice' }, alg => 'ES256',
+                               key => $private, extra_headers => { kid => 'alice' });
+        my $claims = decode_jwt(token => $token, accepted_alg => 'ES256',
+                                kid_keys => { keys => [$public] });
 
-        my $pubkey = Crypt::PK::RSA->new('rs256-4096-public.pem');
-        my $jwk_hash = $pubkey->export_key_jwk('public', 1);
-        $jwk_hash->{kid} = 'key1';
-        my $keylist = {
-          keys => [
-            $jwk_hash,
-          ]
-        };
+    **Since: 0.019** A hash mapping key IDs to PEM certificate strings is also
+    accepted, either directly or as JSON.
 
-    The structure described above is used e.g. by [https://www.googleapis.com/oauth2/v2/certs](https://www.googleapis.com/oauth2/v2/certs)
+        my $claims = decode_jwt(token => $token, accepted_alg => 'RS256',
+                                kid_keys => { alice => $certificate_pem });
 
-        use Mojo::UserAgent;
-        my $ua = Mojo::UserAgent->new;
-        my $google_keys = $ua->get('https://www.googleapis.com/oauth2/v2/certs')->result->json;
-        my $payload = decode_jwt(token => $t, kid_keys => $google_keys);
+    Lookup uses `kid` and `alg` from the combined JOSE header. In JSON JWS
+    each can appear in `protected` or `header`. In JSON JWE each can appear
+    in `protected`, `header` (per recipient) or `unprotected` (shared).
 
-    **Since: 0.019** An alternative structure (used e.g. by [https://www.googleapis.com/oauth2/v1/certs](https://www.googleapis.com/oauth2/v1/certs)) is also accepted:
-
-        use LWP::Simple;
-        my $google_certs = get('https://www.googleapis.com/oauth2/v1/certs');
-        my $payload = decode_jwt(token => $t, kid_keys => $google_certs);
-
-    When the token header contains a `kid` item, the corresponding key is looked up in the `kid_keys` list and used for token
-    decoding (you do not need to pass the explicit key via the `key` parameter). Add a `kid` header on the encode side via ["extra\_headers"](#extra_headers).
-
-    For JSON JWE, `kid_keys` lookup uses the combined JOSE header. The `kid` and `alg` parameters
-    can each appear in `protected`, `header` (per-recipient) or `unprotected` (shared).
-
-    **INCOMPATIBLE CHANGE Since: 0.023** When `kid_keys` is specified, decoding croaks if the token header does not contain a `kid` value or
-    if the `kid` was not found in `kid_keys`. In General JSON, lookup applies
-    separately to each signature or recipient. A missing key makes that entry
-    unavailable. The key set itself must still pass all validation checks.
+    **INCOMPATIBLE CHANGE Since: 0.023** When using `kid_keys`, a missing or
+    unknown `kid` causes decoding to fail for compact and flattened tokens.
+    In General JSON, lookup applies separately to each signature or recipient.
+    A missing key makes that entry unavailable. The key set itself must still
+    pass all validation checks.
 
 - verify\_signatures
 
@@ -328,8 +194,11 @@ Named arguments:
 
         Require at least one valid signature for each listed key ID. Supply a
         nonempty list of unique IDs and a trusted `kid_keys` mapping. Use distinct
-        keys for independent signers. An explicit `key` cannot override this lookup.
+        keys for independent signers. An explicit `key` is rejected.
         Other signatures need not verify.
+
+    For example, require signatures from both Alice and Bob using a trusted
+    JWK Set containing their public keys.
 
         my ($headers, $payload) = decode_jwt(
           token => $jws, kid_keys => $trusted_keys, accepted_alg => ['RS256', 'ES256'],
@@ -347,70 +216,53 @@ Named arguments:
 
     **Since: 0.023**
 
-    `1` - use `jwk` header value for validating JWS signature if neither `key` nor `kid_keys` specified, **BEWARE: DANGEROUS, INSECURE.**
-
-    `0` (default) - ignore `jwk` header value when validating JWS signature
+    Disabled by default. Set to `1` to verify a JWS with the protected `jwk`
+    header if neither `key` nor `kid_keys` is supplied.
 
     The protected `jwk` header must contain an RSA, ECDSA, Ed25519 or Ed448 public key.
-    **Since: 0.040** an embedded `OKP` key can verify `Ed25519` or `Ed448`
+    **Since: 0.040** An embedded `OKP` key can verify `Ed25519` or `Ed448`
     signatures when `crv` matches the algorithm. For `EdDSA`, `crv` selects
     either Ed25519 or Ed448.
 
-    The sender supplies the embedded key. Verify that the key belongs to the
+    **Warning** The sender supplies the embedded key. Verify that it belongs to the
     expected signer before trusting the claims ([RFC 7515 section 10.3](https://www.rfc-editor.org/rfc/rfc7515.html#section-10.3)).
 
 - allow\_none
 
-    `1` - accept JWS tokens with `none` 'alg' header value (which means that token has no signature), **BEWARE: DANGEROUS, INSECURE.**
-
-    `0` (default) - do not allow JWS with `none` 'alg' header value
+    Disabled by default. Set to `1` to accept an unsecured JWS with `alg`
+    set to `none` and an empty signature. `accepted_alg` still applies.
+    General JWS never counts `none` as a valid signature.
 
 - ignore\_signature
 
-    `1` - do not check signature on JWS tokens, **BEWARE: DANGEROUS, INSECURE.**
-
-    `0` (default) - check signature on JWS tokens
+    Disabled by default. Set to `1` to skip signature verification and the
+    `accepted_alg` check for compact or flattened JWS. **Do not trust the
+    resulting payload or header.** General JWS rejects this option.
 
 - accepted\_alg
 
-    **Since: 0.038** **SECURITY:** strongly recommended. Pinning `accepted_alg` to
-    the algorithm (or family) you actually expect prevents "alg confusion"
-    attacks where a forged token swaps the `alg` header to a different family
-    \- see the SECURITY note under `key`.
+    Restrict the JWS signature or JWE key management algorithm to a name,
+    an array reference of names or a regular expression. By default, all
+    supported algorithms except `none` are allowed. Pin the expected algorithm
+    for each key ([RFC 8725 section 3.1](https://www.rfc-editor.org/rfc/rfc8725.html#section-3.1)).
 
-    Accepted value types:
+        my $claims = decode_jwt(token => $token, key => $rsa_public,
+                                accepted_alg => 'RS256');
 
-    - `undef` (default) - accept all `alg` algorithms except `none` (for accepting `none` use `allow_none`)
-    - Scalar string - the single accepted `alg` name
-    - ARRAY ref - list of accepted `alg` names
-    - `Regexp` - the `alg` value must match this regexp
+    For multiple allowed algorithms, use an array such as
+    `['RS256', 'ES256']` or a regular expression such as `qr/\ARS(256|384|512)\z/`.
 
-    Example:
-
-        my $payload = decode_jwt(token=>$t, key=>$k, accepted_alg=>'HS256');
-        my $payload = decode_jwt(token=>$t, key=>$k, accepted_alg=>['HS256','HS384']);
-        my $payload = decode_jwt(token=>$t, key=>$k, accepted_alg=>qr/^HS(256|384|512)$/);
-
-    **INCOMPATIBLE CHANGE Since: 0.038** Any other argument type (HASH ref,
-    CODE ref, GLOB ref, etc.) now croaks at decode time; previously such typos
-    silently became no-ops on the JWE side.
+    **Since: 0.038** Unsupported argument types cause an error.
 
 - accepted\_enc
 
-    JWE only. Restricts which content-encryption algorithms are accepted.
+    Restrict the JWE content encryption algorithm. The default allows all
+    supported `enc` values. This check applies only to JWE, so also set
+    `accepted_alg` to the expected JWE key management algorithm.
 
-    Accepted value types (same shape as ["accepted\_alg"](#accepted_alg)):
-
-    - `undef` (default) - accept all `enc` algorithms
-    - Scalar string - the single accepted `enc` name
-    - ARRAY ref - list of accepted `enc` names
-    - `Regexp` - the `enc` value must match this regexp
-
-    Example:
-
-        my $payload = decode_jwt(token=>$t, key=>$k, accepted_enc=>'A192GCM');
-        my $payload = decode_jwt(token=>$t, key=>$k, accepted_enc=>['A192GCM','A256GCM']);
-        my $payload = decode_jwt(token=>$t, key=>$k, accepted_enc=>qr/^A(128|192|256)GCM$/);
+    The value can be a name such as `'A256GCM'`, an array reference such
+    as `['A192GCM', 'A256GCM']` or a regular expression such as
+    `qr/\AA(128|192|256)GCM\z/`. Unsupported argument types cause an error.
 
 - detached\_payload
 
@@ -427,32 +279,33 @@ Named arguments:
 
     **Since: 0.040** Set to `1` to require a standalone JWS with protected
     `b64=false` and `crit=["b64"]`. The default rejects this encoding.
-    Use the same setting as the signer, independently of whether the payload
-    is detached. Do not enable this option for JWTs.
+    Use the same setting as the signer for inline and detached payloads in all
+    three serializations. Do not enable this option for JWTs.
 
         my $bytes = decode_jwt(token => $jws, key => $key, accepted_alg => 'HS256',
                                unencoded_payload => 1, detached_payload => $content);
 
 - decode\_payload
 
-    `0` - do not decode payload, return it as a raw string (octets).
+    `0` returns the payload as octets. Use this when the exact bytes matter.
+    Claim checks require a decoded hash reference.
 
-    `1` - decode payload from JSON string, return it as perl hash ref (or array ref) - decode\_json failure means fatal error (croak).
+    `1` requires JSON decoding. Use this for a JWT claims object or a JSON array.
+    A decoding error or a Perl false result causes an exception.
 
-    `undef` (default) - if possible decode payload from JSON string, if decode\_json fails return payload as a raw string (octets).
-    With `detached_payload` or `unencoded_payload => 1`, the default is
-    to return octets. Set `decode_payload => 1` to parse JSON explicitly.
+    `undef` (default) tries to decode JSON and falls back to octets if decoding
+    fails or returns `undef`. With `detached_payload` or
+    `unencoded_payload => 1`, the default is to return octets.
+    Set `decode_payload => 1` to parse JSON explicitly in those cases.
 
 - decode\_header
 
-    `0` (default) - `decode_jwt` returns just the decoded payload (scalar
-    context).
+    By default, `decode_jwt` returns just the payload. Set `decode_header`
+    to `1` to also receive the header. For JSON serialization this combines
+    the protected and unprotected parameters.
 
-    `1` - `decode_jwt` returns `($header, $payload)`; useful when you need
-    to inspect the JWT header (e.g. `alg`, `kid`, `typ`).
-
-        my $payload            = decode_jwt(token=>$t, key=>$k);
-        my ($header, $payload) = decode_jwt(token=>$t, key=>$k, decode_header=>1);
+        my ($header, $claims) = decode_jwt(token => $jws, key => $signing_key,
+                                            accepted_alg => 'HS256', decode_header => 1);
 
     For General JWS, `any` returns the first successful signature's merged
     header. `all` and required key IDs return an array reference of verified
@@ -464,146 +317,99 @@ Named arguments:
 
 - verify\_iss
 
-    **INCOMPATIBLE CHANGE Since: 0.024** If `verify_iss` is specified and the
-    `iss` (Issuer) claim is completely missing, verification fails.
+    Check the Issuer (`iss`) claim. This option and `verify_aud`,
+    `verify_sub` and `verify_jti` accept the same checks. A scalar requires
+    an exact string match (since 0.029), a regular expression must match the
+    value, and a code reference receives the value and must return true.
+    `undef` (the default) disables the check. Since 0.024, a missing claim
+    fails a configured check.
 
-    `CODE ref` - subroutine (with 'iss' claim value passed as argument) should return `true` otherwise verification fails
-
-    `Regexp ref` - 'iss' claim value has to match given regexp otherwise verification fails
-
-    `Scalar` - 'iss' claim value has to be equal to given string. **Since: 0.029**
-
-    `undef` (default) - do not verify 'iss' claim
+        my $claims = decode_jwt(
+          token => $token, key => $rsa_public, accepted_alg => 'RS256',
+          verify_iss => 'https://issuer.example', verify_aud => 'my-service',
+          verify_exp => 1,
+        );
 
 - verify\_aud
 
-    **INCOMPATIBLE CHANGE Since: 0.024** If `verify_aud` is specified and the
-    `aud` (Audience) claim is completely missing, verification fails.
-
-    `CODE ref` - subroutine (with 'aud' claim value passed as argument) should return `true` otherwise verification fails
-
-    `Regexp ref` - 'aud' claim value has to match given regexp otherwise verification fails
-
-    `Scalar` - 'aud' claim value has to be equal to given string. **Since: 0.029**
-
-    `undef` (default) - do not verify 'aud' claim
-
-    **Since: 0.036** The `aud` claim may also be an array of strings. The
-    check succeeds if at least one array element matches; the configured check
-    (CODE, Regexp, Scalar) is applied individually to each element.
+    Check the Audience (`aud`) claim as described under `verify_iss`.
+    **Since: 0.036** If `aud` is an array, `decode_jwt` checks each element
+    separately. At least one must match.
 
 - verify\_sub
 
-    **INCOMPATIBLE CHANGE Since: 0.024** If `verify_sub` is specified and the
-    `sub` (Subject) claim is completely missing, verification fails.
-
-    `CODE ref` - subroutine (with 'sub' claim value passed as argument) should return `true` otherwise verification fails
-
-    `Regexp ref` - 'sub' claim value has to match given regexp otherwise verification fails
-
-    `Scalar` - 'sub' claim value has to be equal to given string. **Since: 0.029**
-
-    `undef` (default) - do not verify 'sub' claim
+    Check the Subject (`sub`) claim as described under `verify_iss`.
 
 - verify\_jti
 
-    **INCOMPATIBLE CHANGE Since: 0.024** If `verify_jti` is specified and the
-    `jti` (JWT ID) claim is completely missing, verification fails.
-
-    `CODE ref` - subroutine (with 'jti' claim value passed as argument) should return `true` otherwise verification fails
-
-    `Regexp ref` - 'jti' claim value has to match given regexp otherwise verification fails
-
-    `Scalar` - 'jti' claim value has to be equal to given string. **Since: 0.029**
-
-    `undef` (default) - do not verify 'jti' claim
+    Check the JWT ID (`jti`) claim as described under `verify_iss`.
 
 - verify\_claims
 
-    **Since: 0.039** HASH ref with checks of other claims (e.g. `nonce`, `azp`):
+    **Since: 0.039** Supply a hash reference of checks for other claims.
 
-        verify_claims => { nonce => $expected, azp => qr/^client/, amr => sub { ... } }
+        verify_claims => {
+          nonce => $expected,
+          azp   => qr/\Aclient/,
+          amr   => sub { ref($_[0]) eq 'ARRAY' && grep { $_ eq 'otp' } @{$_[0]} },
+        }
 
-    Each check (CODE ref, Regexp ref or Scalar) works like `verify_jti`; if
-    the claim is missing or the check is `undef`, verification fails. Claims
-    having their own `verify_XXX` option are not allowed here.
+    Each check works like `verify_iss`. Verification fails if the claim is
+    missing or the check is `undef`. Claims
+    with dedicated checks (`exp`, `nbf`, `iat`, `iss`, `aud`, `sub` and
+    `jti`) are not allowed here.
 
 - verify\_iat
 
-    **NOTE:** `verify_iat` is asymmetric with `verify_nbf`/`verify_exp`.
-    Omitting the key entirely (the true default) means "no iat check".
-    Passing `verify_iat => undef` is **not** the same as omitting it - it
-    explicitly enables the present-but-must-be-valid check below.
-
-    `undef` - "validate-if-present" mode: if the payload contains an 'iat'
-    claim it must not be in the future (modulo `leeway`), otherwise
-    verification croaks; if 'iat' is absent, no error is raised. Useful when
-    you want to honor an issuer's 'iat' when they provide one but not insist
-    on it being there.
-
-    `0` - ignore 'iat' claim (same as omitting the key)
-
-    `1` - require valid 'iat' claim: payload must contain 'iat' and it must
-    not be in the future (modulo `leeway`); croaks otherwise.
-
-    If the `verify_iat` key is not passed at all, no iat check is performed
-    regardless of whether the payload contains an 'iat' claim.
+    By default, `decode_jwt` ignores the Issued At (`iat`) claim.
+    Omitting `verify_iat` is equivalent to passing `0`. Passing an explicit
+    `undef` enables validation when `iat` is present. Pass `1` to require
+    the claim. When checked, `iat` must be at or before the current time
+    plus `leeway`.
 
 - verify\_nbf
 
-    `undef` (default) - Not Before 'nbf' claim must be valid if present
-
-    `0` - ignore 'nbf' claim
-
-    `1` - require valid 'nbf' claim
+    By default (`undef`), check the Not Before (`nbf`) claim if present.
+    Pass `1` to require it or `0` to ignore it. When checked, `nbf` must
+    be at or before the current time plus `leeway`.
 
 - verify\_exp
 
-    `undef` (default) - Expiration Time 'exp' claim must be valid if present
-
-    `0` - ignore 'exp' claim
-
-    `1` - require valid 'exp' claim
+    By default (`undef`), check the Expiration Time (`exp`) claim if present.
+    Pass `1` to require it or `0` to ignore it. The token expires when the
+    current time reaches `exp` plus `leeway`.
 
 - leeway
 
-    Tolerance in seconds related to `verify_exp`, `verify_nbf` and `verify_iat`. Default is `0`.
+    Clock tolerance in seconds for `verify_exp`, `verify_nbf` and
+    `verify_iat`. The default is `0`.
 
 - ignore\_claims
 
-    `1` - do not check claims (iat, exp, nbf, iss, aud, sub, jti, verify\_claims), **BEWARE: DANGEROUS, INSECURE.**
-
-    `0` (default) - check claims
+    Disabled by default. Set to `1` to skip all payload claim checks,
+    including expiration and `verify_claims`. This leaves header checks
+    such as `verify_typ` in effect.
 
 - verify\_typ
 
-    **Since: 0.036**
+    **Since: 0.036** A defined check requires the `typ` header parameter.
+    By default (`undef`), this check is disabled.
 
-    `CODE ref` - the subroutine receives the original `typ` value and must return a true value.
+    A code reference receives the original `typ` value and must return true.
+    A regular expression must match the original value.
 
-    `Regexp ref` - the original `typ` value must match the regular expression.
-
-    `Scalar` - `typ` must be a JSON string. Since 0.040, `decode_jwt` lowercases
+    For a scalar check, `typ` must be a JSON string. Since 0.040, `decode_jwt` lowercases
     both strings for comparison and adds `application/` to each value that has
     no slash. For example, `verify_typ => 'JWT'` accepts `jwt` and
     `application/JWT`. Use `verify_typ => qr/\AJWT\z/` for an exact match.
 
-    `undef` (default) - do not verify 'typ' header parameter
-
 - tolerate\_padding
 
-    **Since: 0.037** (semantics clarified **Since: 0.038**). Both modes accept tokens whose segments include trailing `=` Base64 padding
-    characters (which are not produced by spec-compliant encoders); they differ
-    only in what gets fed to the signature check.
-
-    `0` (default) - strip `=` padding from each segment **before** computing
-    the signature input. Compatible with the strict RFC 7515 producer (no
-    padding signed). If the producer signed the _padded_ form, signature
-    verification will fail in this mode.
-
-    `1` - keep `=` padding as part of the signature input. Required to verify
-    tokens produced by libraries (some Java implementations) that include
-    padding in the bytes that were signed.
+    **Since: 0.037** Both modes accept trailing base64url padding (`=`) in
+    compact tokens. The default (`0`) removes padding before verifying the
+    JWS signing input or authenticating the JWE protected header. Set to `1`
+    if the producer authenticated the padded form. An `=` in an unencoded
+    JWS payload is always literal payload data.
 
 ## encode\_jwt
 
@@ -618,30 +424,31 @@ Named arguments:
 
 - payload
 
-    Mandatory. Accepts a string (raw bytes), a HASH ref, or an ARRAY ref.
-    HASH ref and ARRAY ref payloads are serialized as JSON strings; string
-    payloads are passed through verbatim.
+    Mandatory. Pass raw bytes, a hash reference or an array reference.
+    `encode_jwt` serializes hashes and arrays as UTF-8 JSON with sorted
+    object keys. Strings are used verbatim, including an empty string.
+    Encode wide characters to bytes first.
 
-        my $token = encode_jwt(payload=>"any raw data",  key=>$k, alg=>'HS256');
-        my $token = encode_jwt(payload=>{a=>1, b=>2},    key=>$k, alg=>'HS256');
-        my $token = encode_jwt(payload=>[11,22,33,44],   key=>$k, alg=>'HS256');
+        my $token = encode_jwt(payload => { sub => 'alice' }, key => $signing_key,
+                               alg => 'HS256', serialization => 'flattened');
 
 - detached
 
     **Since: 0.040** Set to `1` to sign the full JWS payload and omit it from the
-    result. Compact serialization produces `header..signature`. JSON serialization
-    omits the `payload` member. The signing input still uses base64url by default.
+    result. Compact serialization produces `header..signature`. Both flattened
+    and General JSON omit the `payload` member. The signing input still uses base64url by default.
     Send the exact payload bytes separately, after any serialization or compression.
 
         my $jws = encode_jwt(alg => 'HS256', key => $key, payload => $content,
                              detached => 1);
 
-- unencoded\_payload
+- unencoded\_payload (JWS signing)
 
     **Since: 0.040** Set to `1` for a standalone JWS that signs the payload
     octets directly ([RFC 7797](https://www.rfc-editor.org/rfc/rfc7797.html)).
     This adds `b64=false` and `crit=["b64"]` to the protected header.
-    JWTs cannot use this option.
+    JWTs cannot use this option. Both functions reject an unencoded payload
+    when `typ` identifies a JWT.
 
     An inline compact payload may contain printable ASCII, including spaces,
     except for a period. An inline JSON payload must be valid UTF-8
@@ -653,186 +460,177 @@ Named arguments:
 
 - alg
 
-    The 'alg' header value is mandatory for both JWE and JWS tokens.
+    Mandatory. Specify the algorithm at the top level for compact and flattened
+    serialization, or in each signature or recipient for General JSON.
 
-    Supported JWE 'alg' algorithms:
+    For JWE, `alg` selects how the recipient obtains the content encryption
+    key (CEK). The following key sizes are in bytes.
 
-        dir
-        A128KW
-        A192KW
-        A256KW
-        A128GCMKW
-        A192GCMKW
-        A256GCMKW
-        PBES2-HS256+A128KW
-        PBES2-HS384+A192KW
-        PBES2-HS512+A256KW
-        RSA-OAEP
-        RSA-OAEP-256
-        RSA-OAEP-384
-        RSA-OAEP-512
-        RSA1_5
-        ECDH-ES+A128KW
-        ECDH-ES+A192KW
-        ECDH-ES+A256KW
-        ECDH-ES
+        JWE alg             Key
+        ------------------  ----------------------------------------------
+        dir                 Shared CEK of the size required by enc
+        A128KW              16-byte AES key
+        A192KW              24-byte AES key
+        A256KW              32-byte AES key
+        A128GCMKW           16-byte AES key
+        A192GCMKW           24-byte AES key
+        A256GCMKW           32-byte AES key
+        PBES2-HS256+A128KW  Password bytes
+        PBES2-HS384+A192KW  Password bytes
+        PBES2-HS512+A256KW  Password bytes
+        RSA-OAEP            RSA (OAEP with SHA-1)
+        RSA-OAEP-256        RSA (OAEP with SHA-256)
+        RSA-OAEP-384        RSA (OAEP with SHA-384)
+        RSA-OAEP-512        RSA (OAEP with SHA-512)
+        RSA1_5              RSA (PKCS #1 v1.5)
+        ECDH-ES             EC, X25519 or X448
+        ECDH-ES+A128KW      EC, X25519 or X448
+        ECDH-ES+A192KW      EC, X25519 or X448
+        ECDH-ES+A256KW      EC, X25519 or X448
 
-    **Since: 0.040** All four ECDH-ES algorithms accept X448 keys
-    (`kty=OKP`, `crv=X448`) as specified in RFC 8037 section 3.2.
+    **Since: 0.040** `RSA-OAEP-384` and `RSA-OAEP-512` use the named digest
+    for both OAEP and MGF1 ([IANA JOSE registry](https://www.iana.org/assignments/jose/jose.xhtml)).
+    All four ECDH-ES algorithms now support both X25519 and X448
+    ([RFC 8037 section 3.2](https://www.rfc-editor.org/rfc/rfc8037.html#section-3.2)).
 
-    Supported JWS algorithms:
+    With `dir` and `ECDH-ES`, the second compact segment is empty.
+    **Since: 0.040** `encode_jwt` omits `encrypted_key` in flattened and General JSON
+    ([RFC 7516 section 7.2](https://www.rfc-editor.org/rfc/rfc7516.html#section-7.2)).
+    `decode_jwt` also accepts an empty `encrypted_key` string for these algorithms.
 
-        none   ...  no integrity (NOTE: disabled by default)
-        HS256  ...  HMAC+SHA256 integrity
-        HS384  ...  HMAC+SHA384 integrity
-        HS512  ...  HMAC+SHA512 integrity
-        RS256  ...  RSA+PKCS1-V1_5 + SHA256 signature
-        RS384  ...  RSA+PKCS1-V1_5 + SHA384 signature
-        RS512  ...  RSA+PKCS1-V1_5 + SHA512 signature
-        PS256  ...  RSA+PSS + SHA256 signature
-        PS384  ...  RSA+PSS + SHA384 signature
-        PS512  ...  RSA+PSS + SHA512 signature
-        ES256  ...  ECDSA + SHA256 signature
-        ES256K ...  ECDSA + SHA256 signature
-        ES384  ...  ECDSA + SHA384 signature
-        ES512  ...  ECDSA + SHA512 signature
-        Ed25519 ... Ed25519 signature (RFC 9864)
-        Ed448  ...  Ed448 signature (RFC 9864)
-        EdDSA  ...  Ed25519 or Ed448 signature (deprecated by RFC 9864, still supported)
+    **Since: 0.040** For all ECDH-ES variants, `encode_jwt` writes the
+    ephemeral public key `epk` as a JWK object
+    ([RFC 7518 section 4.6.1.1](https://www.rfc-editor.org/rfc/rfc7518.html#section-4.6.1.1)).
+    With `decode_header => 1` this is a hash reference. `decode_jwt` still
+    accepts the JSON string emitted by versions through 0.039.
 
-    **Since: 0.039** `Ed25519` and `Ed448`; `EdDSA` with Ed448 keys.
+    For JWS, `alg` selects the signature or MAC algorithm.
+
+        JWS alg   Algorithm and key
+        --------  ---------------------------------------------------
+        none      Unsecured JWS (disabled by default)
+        HS256     HMAC with SHA-256 (at least 32 bytes per RFC 7518)
+        HS384     HMAC with SHA-384 (at least 48 bytes per RFC 7518)
+        HS512     HMAC with SHA-512 (at least 64 bytes per RFC 7518)
+        RS256     RSA PKCS #1 v1.5 with SHA-256
+        RS384     RSA PKCS #1 v1.5 with SHA-384
+        RS512     RSA PKCS #1 v1.5 with SHA-512
+        PS256     RSA-PSS with SHA-256
+        PS384     RSA-PSS with SHA-384
+        PS512     RSA-PSS with SHA-512
+        ES256     ECDSA with P-256 and SHA-256
+        ES256K    ECDSA with secp256k1 and SHA-256
+        ES384     ECDSA with P-384 and SHA-384
+        ES512     ECDSA with P-521 and SHA-512
+        Ed25519   Ed25519
+        Ed448     Ed448
+        EdDSA     Ed25519 or Ed448 (deprecated by RFC 9864)
+
+    See [Key-strength minimums](#key-strength-minimums) for the HMAC and RSA limits enforced
+    by Crypt::JWT.
+
+    **Since: 0.039** `Ed25519` and `Ed448` are supported as explicit algorithm
+    names ([RFC 9864](https://www.rfc-editor.org/rfc/rfc9864.html)). `EdDSA`
+    also accepts Ed448 keys.
 
     **Since: 0.040** `encode_jwt` uses `secp256k1` for the curve name in
-    `epk` and `jwk` headers ([RFC 8812 section 3.1](https://www.rfc-editor.org/rfc/rfc8812.html#section-3.1)).
+    `epk` and `jwk` header objects ([RFC 8812 section 3.1](https://www.rfc-editor.org/rfc/rfc8812.html#section-3.1)).
     `decode_jwt` also accepts the legacy name `P-256K` and preserves the
     original spelling when `decode_header` is enabled.
 
 - enc
 
-    The 'enc' header is mandatory for JWE tokens.
+    Mandatory for JWE. `enc` selects the content encryption algorithm.
+    With `alg => 'dir'`, supply the CEK directly as `key`. The CBC-HMAC
+    algorithms use half of the CEK for authentication and half for encryption.
 
-    Supported 'enc' algorithms:
+        enc             CEK size in bytes
+        --------------  -----------------
+        A128GCM                16
+        A192GCM                24
+        A256GCM                32
+        A128CBC-HS256          32
+        A192CBC-HS384          48
+        A256CBC-HS512          64
 
-        A128GCM
-        A192GCM
-        A256GCM
-        A128CBC-HS256
-        A192CBC-HS384
-        A256CBC-HS512
+    **Since: 0.040** `encode_jwt` rejects unsupported `enc` values before
+    generating or wrapping a CEK. `decode_jwt` checks `enc` before unwrapping
+    the CEK for every JWE key management algorithm.
 
-- key
+- key (signing or encryption)
 
-    A key used for token encryption (JWE) or token signing (JWS). The value depends on `alg` token header value.
+    Supply a key to sign a JWS or encrypt a JWE. Use the signer's private
+    key for asymmetric signatures and the recipient's public key for asymmetric
+    encryption. `none` needs no key. See [Key formats](#key-formats).
 
-        JWS alg header      key value
-        ------------------  ----------------------------------
-        none                no key required
-        HS256               string (raw octets) of any length (or perl HASH ref with JWK, kty=>'oct')
-        HS384               same as HS256
-        HS512               same as HS256
-        RS256               private RSA key, perl HASH ref with JWK key structure,
-                            a reference to SCALAR string with PEM or DER or JSON/JWK data,
-                            object: Crypt::PK::RSA, Crypt::OpenSSL::RSA, Crypt::X509 or Crypt::OpenSSL::X509
-        RS384               private RSA key, see RS256
-        RS512               private RSA key, see RS256
-        PS256               private RSA key, see RS256
-        PS384               private RSA key, see RS256
-        PS512               private RSA key, see RS256
-        ES256               private ECC key, perl HASH ref with JWK key structure,
-                            a reference to SCALAR string with PEM or DER or JSON/JWK data,
-                            an instance of Crypt::PK::ECC
-        ES256K              private ECC key, see ES256
-        ES384               private ECC key, see ES256
-        ES512               private ECC key, see ES256
-        Ed25519             private Ed25519 key
-        Ed448               private Ed448 key
-        EdDSA               private Ed25519 or Ed448 key
+- keypass (private key password)
 
-        JWE alg header      key value
-        ------------------  ----------------------------------
-        dir                 string (raw octets) or perl HASH ref with JWK, kty=>'oct', length depends on 'enc' algorithm
-        A128KW              string (raw octets) 16 bytes (or perl HASH ref with JWK, kty=>'oct')
-        A192KW              string (raw octets) 24 bytes (or perl HASH ref with JWK, kty=>'oct')
-        A256KW              string (raw octets) 32 bytes (or perl HASH ref with JWK, kty=>'oct')
-        A128GCMKW           string (raw octets) 16 bytes (or perl HASH ref with JWK, kty=>'oct')
-        A192GCMKW           string (raw octets) 24 bytes (or perl HASH ref with JWK, kty=>'oct')
-        A256GCMKW           string (raw octets) 32 bytes (or perl HASH ref with JWK, kty=>'oct')
-        PBES2-HS256+A128KW  string (raw octets) of any length (or perl HASH ref with JWK, kty=>'oct')
-        PBES2-HS384+A192KW  string (raw octets) of any length (or perl HASH ref with JWK, kty=>'oct')
-        PBES2-HS512+A256KW  string (raw octets) of any length (or perl HASH ref with JWK, kty=>'oct')
-        RSA-OAEP            public RSA key, perl HASH ref with JWK key structure,
-                            a reference to SCALAR string with PEM or DER or JSON/JWK data,
-                            an instance of Crypt::PK::RSA or Crypt::OpenSSL::RSA
-        RSA-OAEP-256        public RSA key, see RSA-OAEP
-        RSA-OAEP-384        public RSA key, see RSA-OAEP
-        RSA-OAEP-512        public RSA key, see RSA-OAEP
-        RSA1_5              public RSA key, see RSA-OAEP
-        ECDH-ES             public ECC, X25519 or X448 key, perl HASH ref with JWK key structure,
-                            a reference to SCALAR string with PEM or DER or JSON/JWK data,
-                            an instance of Crypt::PK::ECC, Crypt::PK::X25519 or Crypt::PK::X448
-        ECDH-ES+A128KW      public key, see ECDH-ES
-        ECDH-ES+A192KW      public key, see ECDH-ES
-        ECDH-ES+A256KW      public key, see ECDH-ES
+    Optional password for an encrypted private key supplied by reference
+    (e.g. `key => \$pem`). Supported key formats depend on the
+    corresponding CryptX module.
 
-- keypass
+- allow\_none (unsecured JWS)
 
-    Optional. When the `key` parameter is an encrypted private RSA or ECC
-    key (PEM/DER), this parameter holds the password used to decrypt it.
-
-- allow\_none
-
-    `1` - allow JWS with `none` 'alg' header value (which means that token has no signature), **BEWARE: DANGEROUS, INSECURE.**
-
-    `0` (default) - do not allow JWS with `none` 'alg' header value
+    Disabled by default. Set to `1` to allow an unsecured JWS with
+    `alg => 'none'` in compact or flattened serialization.
 
 - extra\_headers
 
-    This optional parameter may contain a HASH ref with items that will be added to JWT header.
+    Optional hash reference of additional protected header parameters.
+    For example, set `kid` to let the verifier select a key with `kid_keys`.
 
-    If you want to use PBES2-based 'alg' like `PBES2-HS512+A256KW` you can set PBES2 salt len (p2s) in bytes and
-    iteration count (p2c) via `extra_headers` like this:
+        my $token = encode_jwt(payload => $claims, key => $rsa_private,
+                               alg => 'RS256', extra_headers => { kid => 'key1' });
 
-        my $token = encode_jwt(payload=>$p, key=>$k, alg=>'PBES2-HS512+A256KW', extra_headers=>{p2c=>8000, p2s=>32});
-        #NOTE: handling of p2s header is a special case, in the end it is replaced with the generated salt
+    For ECDH-ES, supply `apu` and `apv` as unpadded base64url strings.
+    For PBES2, `p2s` on input specifies the length of the random salt in
+    bytes (8 to 9999, default 16). `encode_jwt` replaces it with the
+    base64url-encoded salt. `p2c` is a positive integer iteration count
+    (default 5000, maximum 2147483647).
 
-    `p2c` must be a positive integer and defaults to 5000. `encode_jwt` writes it
-    as a JSON number even when supplied as a numeric string.
-    `decode_jwt` also accepts legacy counts written as decimal digit strings.
-    The `p2s` header must be a base64url string that decodes to at least eight bytes.
+        my $token = encode_jwt(
+          payload => $claims, key => $password, alg => 'PBES2-HS512+A256KW',
+          enc => 'A256GCM', extra_headers => { p2c => 8000, p2s => 32 },
+        );
 
-    You can also use this to specify a `kid` value (see ["kid\_keys"](#kid_keys)):
-
-        my $token = encode_jwt(payload=>$p, key=>$k, alg=>'RS256', extra_headers=>{kid=>'key1'});
+    **Since: 0.040** `encode_jwt` writes `p2c` as a JSON integer even if
+    supplied as a numeric string. `decode_jwt` also accepts legacy counts
+    written as decimal digit strings. It requires a positive count within
+    `$Crypt::JWT::MAX_PBES2_ITER` and at least eight decoded bytes in `p2s`
+    ([RFC 7518 section 4.8.1](https://www.rfc-editor.org/rfc/rfc7518.html#section-4.8.1)).
+    For General JWE, specify `p2s` and `p2c` in each PBES2 recipient's
+    `unprotected_headers`.
 
 - unprotected\_headers
 
-    A HASH ref with additional integrity-unprotected headers (JWS and JWE).
-    `encode_jwt` omits `header` for an empty hash.
-    Not available for `compact` serialization.
+    A hash reference of unprotected parameters for one signature or recipient
+    in JSON serialization. `encode_jwt` omits `header` when it is empty.
 
 - shared\_unprotected\_headers
 
-    A HASH ref with additional integrity-unprotected headers (JWE only).
-    `encode_jwt` omits `unprotected` for an empty hash.
-    Not available for `compact` serialization.
+    A hash reference of unprotected parameters shared by all recipients of a
+    JSON JWE. `encode_jwt` omits `unprotected` for an empty hash.
 
 - aad
 
-    Additional Authenticated Data is a scalar of arbitrary bytes for JSON JWE.
-    It is authenticated but not encrypted. `encode_jwt` omits `aad` for an empty string.
+    For JSON JWE, pass additional authenticated data as raw bytes. These bytes
+    are authenticated and visible to anyone reading the message.
+    `encode_jwt` omits `aad` for an empty string. `decode_jwt` authenticates
+    the transmitted `aad` automatically and does not return it in the header.
 
-- serialization
+- serialization (output format)
 
     Choose `compact` (default), `flattened` or `general`. General JSON requires
-    exactly one of ["signatures"](#signatures) or ["recipients"](#recipients). Specify `alg`, `key` and
-    optional `keypass` inside each entry. Even a single entry produces an array.
+    exactly one of `signatures` or `recipients`. Specify `alg`, `key` and
+    optional `keypass` inside each entry. The array must contain at least one
+    entry and at most `$Crypt::JWT::MAX_JOSE_ENTRIES` (default 64).
 
 - signatures
 
     **Since: 0.040** An array reference of signing configurations for
     [General JWS JSON serialization](https://www.rfc-editor.org/rfc/rfc7515.html#section-7.2.1).
     Each signer can supply protected `extra_headers` and `unprotected_headers`.
-    The payload, automatic claims, ["zip"](#zip), `detached` and `unencoded_payload`
+    The payload, automatic claims, `zip`, `detached` and `unencoded_payload`
     are shared. All signatures use the same effective `b64` value.
 
         my $jws = encode_jwt(
@@ -852,6 +650,11 @@ Named arguments:
     `zip` and `aad` at the top level. The payload is encrypted once.
     Every recipient can independently recover the same content encryption key.
 
+    `encode_jwt` puts `enc` in the shared protected header. Each recipient's
+    `header` contains `alg` and any generated key management parameters
+    (`epk`, `p2s` and `p2c`, or the key wrapping `iv` and `tag`). In compact
+    and flattened JWE, these parameters go in the protected header instead.
+
         my $jwe = encode_jwt(
           serialization => 'general', payload => $data, enc => 'A256GCM',
           recipients => [
@@ -859,7 +662,7 @@ Named arguments:
             { alg => 'ECDH-ES+A256KW', key => $ec_public,  unprotected_headers => { kid => 'bob' } },
           ],
         );
-        my $data = decode_jwt(
+        my $decrypted = decode_jwt(
           serialization => 'general', token => $jwe, key => $ec_private,
           accepted_alg => 'ECDH-ES+A256KW', accepted_enc => 'A256GCM',
         );
@@ -867,7 +670,10 @@ Named arguments:
     `dir` and `ECDH-ES` are supported only for a single recipient.
     For multiple recipients, use algorithms that wrap or encrypt a common key.
     Recipient headers and the list of recipients are unprotected. Restrict the
-    allowed algorithms and use trusted keys.
+    allowed algorithms and use trusted keys. After checking the message
+    structure and header consistency, `decode_jwt` tries recipients in order
+    until one satisfies the header checks and authenticates the ciphertext.
+    Payload decoding and claim checks run once.
 
 - zip
 
@@ -883,9 +689,9 @@ Named arguments:
     compressed bytes. Omit `zip` for JWS unless all recipients support this
     extension.
 
-        my $jws = encode_jwt(payload => $p, key => $k, alg => 'HS256', zip => 'deflate');
+        my $jws = encode_jwt(payload => $claims, key => $signing_key, alg => 'HS256', zip => 'deflate');
         # Specify a compression level (default 6)
-        my $jws9 = encode_jwt(payload => $p, key => $k, alg => 'HS256', zip => ['deflate', 9]);
+        my $jws9 = encode_jwt(payload => $claims, key => $signing_key, alg => 'HS256', zip => ['deflate', 9]);
 
 - auto\_iat
 
@@ -894,9 +700,9 @@ Named arguments:
 
     `0` (default) - do not set the `iat` claim.
 
-    **NOTE:** takes effect only when the `payload` argument is a HASH ref;
-    silently ignored for string/ARRAY-ref payloads. Same applies to
-    `relative_exp`, `relative_nbf` and `auto_jti`.
+    `auto_iat`, `relative_exp`, `relative_nbf` and `auto_jti` update the
+    caller's payload hash in place, overwriting any existing values. These
+    options apply once per message and are ignored for strings and arrays.
 
 - relative\_exp
 
@@ -920,19 +726,72 @@ Named arguments:
 
     See note under `auto_iat` about HASH-ref payloads.
 
+# KEY FORMATS
+
+`encode_jwt` and `decode_jwt` accept the following forms of `key`.
+Choose the key type and length for the algorithm listed under [encode\_jwt](#encode_jwt).
+
+- Symmetric keys
+
+    Pass raw bytes or a JWK hash reference with `kty` set to `oct` and
+    `k` containing the base64url-encoded key. This applies to HMAC, AES key
+    wrapping, direct encryption and PBES2 passwords.
+
+        use Crypt::JWT qw(encode_jwt decode_jwt);
+        use Crypt::Misc qw(encode_b64u);
+        use Crypt::PRNG qw(random_bytes);
+
+        my $key = random_bytes(32);
+        my $jwk = { kty => 'oct', k => encode_b64u($key) };
+        my $token = encode_jwt(payload => { sub => 'alice' }, alg => 'HS256', key => $key);
+        my $claims = decode_jwt(token => $token, accepted_alg => 'HS256', key => $jwk);
+
+- Asymmetric keys
+
+    Pass a JWK hash reference, a scalar reference to PEM, DER or JWK JSON
+    data, or a matching key object. For example, sign with an RSA key object
+    and verify using the public key in PEM format.
+
+        use Crypt::JWT qw(encode_jwt decode_jwt);
+        use Crypt::PK::RSA;
+
+        my $rsa = Crypt::PK::RSA->new->generate_key(256, 65537);  # 2048 bits
+        my $pem = $rsa->export_key_pem('public');
+        my $token = encode_jwt(payload => { sub => 'alice' }, alg => 'RS256', key => $rsa);
+        my $claims = decode_jwt(token => $token, accepted_alg => 'RS256', key => \$pem);
+
+    Supported CryptX objects are [Crypt::PK::RSA](https://metacpan.org/pod/Crypt%3A%3APK%3A%3ARSA), [Crypt::PK::ECC](https://metacpan.org/pod/Crypt%3A%3APK%3A%3AECC),
+    [Crypt::PK::Ed25519](https://metacpan.org/pod/Crypt%3A%3APK%3A%3AEd25519), [Crypt::PK::Ed448](https://metacpan.org/pod/Crypt%3A%3APK%3A%3AEd448), [Crypt::PK::X25519](https://metacpan.org/pod/Crypt%3A%3APK%3A%3AX25519) and
+    [Crypt::PK::X448](https://metacpan.org/pod/Crypt%3A%3APK%3A%3AX448). RSA also accepts [Crypt::OpenSSL::RSA](https://metacpan.org/pod/Crypt%3A%3AOpenSSL%3A%3ARSA). For public
+    RSA keys, you can pass a [Crypt::X509](https://metacpan.org/pod/Crypt%3A%3AX509) or [Crypt::OpenSSL::X509](https://metacpan.org/pod/Crypt%3A%3AOpenSSL%3A%3AX509) certificate.
+
+**Warning** Passing public key bytes as a bare scalar allows them to be
+used as an HMAC secret if the verifier also accepts HMAC algorithms.
+Use a reference such as `\$pem` and set `accepted_alg`.
+
+When verifying or decrypting with a JWK hash (including a JWK Set or
+protected `jwk` header), `decode_jwt` checks the optional `use`,
+`key_ops` and `alg` metadata. `use` must be `sig` for JWS or `enc`
+for JWE. A `key_ops` array must allow `verify` for JWS or at least one
+of `decrypt`, `unwrapKey`, `deriveKey` or `deriveBits` for JWE.
+
+For JWS, a JWK's `alg` must match the algorithm family (HS, RS, PS, ES
+or EdDSA). For JWE it must match `alg` exactly, except that `dir` uses
+`enc` for this check. Set `accepted_alg` and, for JWE, `accepted_enc`
+to enforce the exact algorithms you expect.
+
 # SECURITY CONSIDERATIONS
 
 ## Configuration knobs
 
-The library exposes four tunable package variables. Set them once at
-program startup (typically in a `BEGIN` block) before any
-`encode_jwt`/`decode_jwt` call.
+Set these package variables after loading Crypt::JWT and before calling
+`encode_jwt` or `decode_jwt`.
 
 - `$Crypt::JWT::MAX_PBES2_ITER` (default `3_000_000`)
 
-    Maximum accepted PBES2 `p2c` (iteration count) on decode. Caps CPU time
-    spent on PBKDF2 for an attacker-controlled token. For General JWE this
-    limit also applies to the sum of attempted iterations. **Since: 0.038**
+    **Since: 0.038** Maximum accepted PBES2 `p2c` (iteration count) on decode.
+    **Since: 0.040** For General JWE this limit also applies to the sum of
+    iterations across attempted recipients.
 
 - `$Crypt::JWT::MAX_JOSE_ENTRIES` (default `64`)
 
@@ -946,8 +805,8 @@ program startup (typically in a `BEGIN` block) before any
 
 - `$Crypt::JWT::MIN_HMAC_KEY_LEN` (default `4`)
 
-    Minimum HMAC key length (bytes) for HS256/384/512. See ["Key-strength
-    minimums"](#key-strength-minimums) below for the rationale and recommended override values.
+    Minimum HMAC key length (bytes) for HS256/384/512. See
+    [Key-strength minimums](#key-strength-minimums) for the sizes required by RFC 7518.
     **Since: 0.038**
 
 - `$Crypt::JWT::MIN_RSA_BITS` (default `2048`)
@@ -958,42 +817,25 @@ program startup (typically in a `BEGIN` block) before any
 
 ## Key-strength minimums
 
-The library enforces the following minimums; tokens that try to sign or
-verify with weaker keys are rejected with a croak. Both knobs are package
-variables and can be tuned at startup if a deployer has a stricter or
-looser policy.
+**HMAC** Use a randomly generated key of at least 32 bytes for `HS256`,
+48 bytes for `HS384` or 64 bytes for `HS512`
+([RFC 7518 section 3.2](https://www.rfc-editor.org/rfc/rfc7518.html#section-3.2)).
+For backward compatibility, the default `$Crypt::JWT::MIN_HMAC_KEY_LEN`
+is only 4 bytes. This single limit applies to all three algorithms on
+both signing and verification.
 
-- **HMAC keys for HS&lt;n>:** minimum length **4 bytes** (overridable via
-`$Crypt::JWT::MIN_HMAC_KEY_LEN`). Applies to `encode_jwt` and
-`decode_jwt` on the HS256 / HS384 / HS512 paths. Tokens that try to sign
-or verify with a shorter key are rejected with a croak.
-
-    **CAUTION:** this default is intentionally **much lower** than RFC 7518
-    section 3.2, which requires the key to be at least the size of the hash
-    output (32 / 48 / 64 bytes for HS256 / HS384 / HS512). The 4-byte floor is
-    a backward-compatibility compromise - the library has long accepted short
-    keys and many existing deployments rely on that - that just blocks the
-    most trivially weak keys (single characters, two-letter strings) while
-    leaving the policy decision in the deployer's hands.
-    Cryptographically, HMAC security is bounded by the entropy of the key:
-    16 random bytes (128 bits) is the smallest size that gives a comfortable
-    security margin against brute-force key recovery; below that you start
-    losing real security.
-
-- **RSA modulus size:** minimum **2048 bits** (overridable via
-`$Crypt::JWT::MIN_RSA_BITS`). Applies to RS256/384/512, PS256/384/512,
-RSA-OAEP, RSA-OAEP-256/384/512, and RSA1\_5 - both signing/encryption and
-verification/decryption. RSA keys with smaller moduli are rejected. This
-matches RFC 7518 section 3.3: "A key of size 2048 bits or larger MUST be
-used with these algorithms".
+**RSA** The default `$Crypt::JWT::MIN_RSA_BITS` is 2048. It applies to
+signing, verification, key encryption and key decryption.
 
 ## RSA1\_5 key encryption
 
-**Since: 0.039** `decode_jwt` does not reveal `RSA1_5` padding or key
-length errors (RFC 7516 section 11.5, Bleichenbacher attack); such tokens
-fail with `JWE: tag mismatch`. The RSA decryption itself is not
-constant-time, so if you do not need `RSA1_5` exclude it via
-`accepted_alg`.
+**Since: 0.039** `decode_jwt` handles `RSA1_5` padding errors and
+incorrect CEK lengths as authentication failures
+([RFC 7516 section 11.5](https://www.rfc-editor.org/rfc/rfc7516.html#section-11.5)).
+Compact and flattened JWE report `JWE: tag mismatch`. General JWE tries
+the remaining recipients and reports a generic failure if none succeeds.
+RSA decryption itself is not constant-time. Exclude `RSA1_5` with
+`accepted_alg` unless you need it for compatibility.
 
 # SEE ALSO
 

@@ -19,7 +19,7 @@ Changes for Crypt-JWT distribution
         - fix: scalar verify_typ compares strings case-insensitively and assumes application/ when no slash is present.
         - fix: encode_jwt and decode_jwt reject JWS signatures with unsupported critical headers.
         - add unencoded_payload for standalone JWS with b64=false (RFC 7797). JWTs still require base64url.
-        - add detached and detached_payload for compact and flattened JWS (RFC 7515 Appendix F).
+        - add detached and detached_payload for compact, flattened and General JSON JWS (RFC 7515 Appendix F).
         - add RSA-OAEP-384 and RSA-OAEP-512 support for JWE.
         - fix: encode_jwt and decode_jwt reject overlapping header names in flattened JWS and JWE.
         - key_from_jwk_header accepts Ed25519 and Ed448 public keys for Ed25519, Ed448 and EdDSA signatures.
@@ -33,6 +33,8 @@ Changes for Crypt-JWT distribution
         - add General JSON JWS with multiple signatures and verify_signatures policies (RFC 7515 section 7.2.1).
         - fix: decode_jwt checks critical extension support per signature in General JWS (RFC 7515 section 5.2).
         - add General JSON JWE with multiple recipients (RFC 7516 section 7.2.1).
+        - limit General JSON to $MAX_JOSE_ENTRIES signatures or recipients (default 64).
+        - apply $MAX_PBES2_ITER across all attempted recipients when decoding General JWE.
 
 0.039   2026-12-18
         - fix: RSA1_5 decryption no longer reveals padding errors (RFC 7516 section 11.5)
@@ -98,7 +100,7 @@ Changes for Crypt-JWT distribution
         - fix #25 more intuitive exceptions
         - support for ES256K
 
-0.026   2019-02-02
+0.026   2020-02-02
         - added support for EdDSA/ed25519 + ECDH/x25519
         - fix #21 Potentially wrong IV in gcm_key_wrap
 

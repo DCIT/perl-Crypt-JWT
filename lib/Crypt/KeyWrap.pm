@@ -367,29 +367,27 @@ Crypt::KeyWrap - Key management and wrapping algorithms for JWE
 
 =head1 SYNOPSIS
 
-   # A192KW wrapping
-   use Crypt::KeyWrap qw(aes_key_wrap);
-   my $kek     = pack("H*", "5840df6e29b02af1ab493b705bf16ea1ae8338f4dcc176a8"); # key encryption key
-   my $cek     = pack("H*", "c37b7e6492584340bed12207808941155068f738"); # content encryption key
-   my $enc_cek = aes_key_wrap($kek, $pt_data); # encrypted content encryption key
+   use Crypt::KeyWrap qw(aes_key_wrap aes_key_unwrap);
+   use Crypt::PRNG qw(random_bytes);
 
-   # A192KW unwrapping
-   use Crypt::KeyWrap qw(aes_key_unwrap);
-   my $kek     = pack("H*", "5840df6e29b02af1ab493b705bf16ea1ae8338f4dcc176a8");
-   my $enc_cek = pack("H*", "138bdeaa9b8fa7fc61f97742e72248ee5ae6ae5360d1ae6a5f54f373fa543b6a");
-   my $cek     = aes_key_unwrap($kek, $enc_cek);
+   # A192KW uses AES Key Wrap without padding.
+   my $kek = random_bytes(24);  # key encryption key
+   my $cek = random_bytes(32);  # content encryption key
+   my $wrapped = aes_key_wrap($kek, $cek, 'AES', 0);
+   my $unwrapped = aes_key_unwrap($kek, $wrapped, 'AES', 0);
+   die "Key mismatch" unless $unwrapped eq $cek;
 
 =head1 DESCRIPTION
 
-Implements key management algorithms from L<RFC 7518|https://tools.ietf.org/html/rfc7518>
+Implements key management algorithms from L<RFC 7518|https://www.rfc-editor.org/rfc/rfc7518.html>
 and the L<IANA JOSE registry|https://www.iana.org/assignments/jose/jose.xhtml>.
 
-These functions are the low-level primitives that L<Crypt::JWT> dispatches
-to when handling JWE C<alg> values. If you are building or consuming JWE
-tokens, use L<Crypt::JWT> instead - it covers algorithm selection, header
-handling, and serialization on top of these wrappers.
+L<Crypt::JWT> uses these low-level functions for JWE key management.
+Use L<Crypt::JWT> for complete tokens, including algorithm selection,
+header validation, resource limits and serialization. Callers using
+Crypt::KeyWrap directly must apply their own limits.
 
-BEWARE: experimental, interface of this module might change!
+B<Experimental> This module's interface may change.
 
 Supported algorithms:
 
@@ -413,7 +411,9 @@ Supported algorithms:
  ECDH-ES                see: ecdh_key_wrap() + ecdh_key_unwrap()
 
 The ECDH-ES functions accept L<Crypt::PK::ECC>, L<Crypt::PK::X25519> and
-L<Crypt::PK::X448> keys. X448 support was added in version 0.040.
+L<Crypt::PK::X448> keys. B<Since: 0.040> Both direct agreement and
+agreement with AES key wrapping support X25519 and X448. Supply optional
+C<$apu> and C<$apv> values as unpadded base64url strings.
 
 =head1 EXPORT
 
@@ -432,9 +432,9 @@ Or all of them at once:
 =head2 aes_key_wrap
 
 AES Key Wrap. Implements C<A128KW>, C<A192KW>, C<A256KW> from RFC 7518
-section 4.4 (L<https://tools.ietf.org/html/rfc7518#section-4.4>) and the
-underlying RFC 3394 (L<https://tools.ietf.org/html/rfc3394>) and RFC 5649
-(L<https://tools.ietf.org/html/rfc5649>) constructions. Also compatible
+section 4.4 (L<https://www.rfc-editor.org/rfc/rfc7518.html#section-4.4>) and the
+underlying RFC 3394 (L<https://www.rfc-editor.org/rfc/rfc3394.html>) and RFC 5649
+(L<https://www.rfc-editor.org/rfc/rfc5649.html>) constructions. Also compatible
 with NIST SP 800-38F (KW, KWP, and TDEA/DES_EDE-based TKW).
 
    $enc_cek = aes_key_wrap($kek, $cek);
@@ -446,9 +446,9 @@ with NIST SP 800-38F (KW, KWP, and TDEA/DES_EDE-based TKW).
    #  $cek     .. content encryption key
    # optional params:
    #  $cipher  .. 'AES' (default) or 'DES_EDE'
-   #  $padding .. 1 (default) -> KWP (RFC 5649): always uses the alternate
+   #  $padding .. 1 (AES default) -> KWP (RFC 5649): always uses the alternate
    #              IV (A65959A6 || msg-len) and pads $cek to a multiple of 8
-   #              (relevant for AES only)
+   #              (DES_EDE requires 0 and defaults to 0)
    #              0 -> KW (RFC 3394): uses the standard all-A6 IV; $cek must
    #              already be a multiple of 8 (AES) or 4 (DES_EDE)
    #  $inverse .. 0 (default) or 1 - use cipher in inverse mode as defined by SP 800-38F
@@ -456,15 +456,15 @@ with NIST SP 800-38F (KW, KWP, and TDEA/DES_EDE-based TKW).
 C<$enc_cek>, C<$cek>, and C<$kek> are binary octets.
 
 B<Since: 0.038> KW (C<$padding=0>) and KWP (C<$padding=1>) are strictly
-separated; KWP always emits the alternate IV even for already-aligned
+separated. KWP always emits the alternate IV even for already-aligned
 input. JWE callers (A*KW, PBES2-*+A*KW, ECDH-ES+A*KW) all use C<$padding=0>
 per RFC 7518.
 
 =head2 aes_key_unwrap
 
-AES Key Unwrap. Inverse of L</aes_key_wrap>; implements C<A128KW>,
+AES Key Unwrap. The inverse of L</aes_key_wrap> implements C<A128KW>,
 C<A192KW>, C<A256KW> from RFC 7518 section 4.4
-(L<https://tools.ietf.org/html/rfc7518#section-4.4>).
+(L<https://www.rfc-editor.org/rfc/rfc7518.html#section-4.4>).
 
    $cek = aes_key_unwrap($kek, $enc_cek);
    # or
@@ -475,9 +475,9 @@ C<A192KW>, C<A256KW> from RFC 7518 section 4.4
    #  $enc_cek .. encrypted content encryption key
    # optional params:
    #  $cipher  .. 'AES' (default) or 'DES_EDE'
-   #  $padding .. 1 (default) -> KWP (RFC 5649): expects the alternate IV
+   #  $padding .. 1 (AES default) -> KWP (RFC 5649): expects the alternate IV
    #              (A65959A6 || msg-len) and strips zero padding
-   #              (relevant for AES only)
+   #              (DES_EDE requires 0 and defaults to 0)
    #              0 -> KW (RFC 3394): expects the standard all-A6 IV
    #  $inverse .. 0 (default) or 1 - use cipher in inverse mode as defined by SP 800-38F
 
@@ -489,28 +489,32 @@ multiple of $blck> on malformed input lengths.
 
 =head2 gcm_key_wrap
 
-AES GCM key wrap algorithm as defined in L<https://tools.ietf.org/html/rfc7518#section-4.7>
+AES GCM key wrap algorithm as defined in L<https://www.rfc-editor.org/rfc/rfc7518.html#section-4.7>
 (implements algorithms C<A128GCMKW>, C<A192GCMKW>, C<A256GCMKW>).
 
    ($enc_cek, $tag, $iv) = gcm_key_wrap($kek, $cek);
-   #or
+   # or
    ($enc_cek, $tag, $iv) = gcm_key_wrap($kek, $cek, $aad);
-   #or
+   # or
    ($enc_cek, $tag, $iv) = gcm_key_wrap($kek, $cek, $aad, $cipher, $iv);
 
    # params:
-   #  $kek     .. key encryption key (16bytes for AES128, 24 for AES192, 32 for AES256)
+   #  $kek     .. key encryption key (16 bytes for AES128, 24 for AES192, 32 for AES256)
    #  $cek     .. content encryption key
    # optional params:
    #  $aad     .. additional authenticated data, default: '' (empty string)
    #  $cipher  .. cipher to be used by GCM, default: 'AES'
-   #  $iv      .. initialization vector (if not defined a random IV is generated)
+   #  $iv      .. initialization vector (default: 12 random bytes)
 
 Values C<$enc_cek>, C<$cek>, C<$aad>, C<$iv>, C<$tag> and C<$kek> are binary octets.
 
+For JWE key wrapping, use the default empty C<$aad> and a fresh 12-byte
+C<$iv>. The returned C<$iv> and 16-byte C<$tag> belong to the wrapped
+key. The JWE ciphertext has its own IV and tag.
+
 =head2 gcm_key_unwrap
 
-AES GCM key unwrap algorithm as defined in L<https://tools.ietf.org/html/rfc7518#section-4.7>
+AES GCM key unwrap algorithm as defined in L<https://www.rfc-editor.org/rfc/rfc7518.html#section-4.7>
 (implements algorithms C<A128GCMKW>, C<A192GCMKW>, C<A256GCMKW>).
 
    $cek = gcm_key_unwrap($kek, $enc_cek, $tag, $iv);
@@ -520,7 +524,7 @@ AES GCM key unwrap algorithm as defined in L<https://tools.ietf.org/html/rfc7518
    $cek = gcm_key_unwrap($kek, $enc_cek, $tag, $iv, $aad, $cipher);
 
    # params:
-   #  $kek     .. key encryption key (16bytes for AES128, 24 for AES192, 32 for AES256)
+   #  $kek     .. key encryption key (16 bytes for AES128, 24 for AES192, 32 for AES256)
    #  $enc_cek .. encrypted content encryption key
    #  $tag     .. GCM's tag
    #  $iv      .. initialization vector
@@ -530,36 +534,42 @@ AES GCM key unwrap algorithm as defined in L<https://tools.ietf.org/html/rfc7518
 
 Values C<$enc_cek>, C<$cek>, C<$aad>, C<$iv>, C<$tag> and C<$kek> are binary octets.
 
+Returns C<undef> if the authentication tag does not match.
+
 =head2 pbes2_key_wrap
 
-PBES2 key wrap algorithm as defined in L<https://tools.ietf.org/html/rfc7518#section-4.8>
+PBES2 key wrap algorithm as defined in L<https://www.rfc-editor.org/rfc/rfc7518.html#section-4.8>
 (implements algorithms C<PBES2-HS256+A128KW>, C<PBES2-HS384+A192KW>, C<PBES2-HS512+A256KW>).
 
    $enc_cek = pbes2_key_wrap($kek, $cek, $alg, $salt, $iter);
 
    # params:
-   #  $kek     .. key encryption key (arbitrary length)
+   #  $kek     .. password bytes
    #  $cek     .. content encryption key
    #  $alg     .. algorithm name e.g. 'PBES2-HS256+A128KW' (see rfc7518)
-   #  $salt    .. pbkdf2 salt
-   #  $iter    .. pbkdf2 iteration count
+   #  $salt    .. raw salt input (at least 8 bytes for JWE)
+   #  $iter    .. positive PBKDF2 iteration count (p2c)
 
 Values C<$enc_cek>, C<$cek>, C<$salt> and C<$kek> are binary octets.
 
+Generate a fresh random salt input for each wrap. Pass the raw bytes
+corresponding to C<p2s>. The function prepends the algorithm name and a
+zero byte to construct the PBKDF2 salt.
+
 =head2 pbes2_key_unwrap
 
-PBES2 key unwrap algorithm. Inverse of L</pbes2_key_wrap>; implements
+PBES2 key unwrap algorithm. The inverse of L</pbes2_key_wrap> implements
 C<PBES2-HS256+A128KW>, C<PBES2-HS384+A192KW>, C<PBES2-HS512+A256KW> from
-RFC 7518 section 4.8 (L<https://tools.ietf.org/html/rfc7518#section-4.8>).
+RFC 7518 section 4.8 (L<https://www.rfc-editor.org/rfc/rfc7518.html#section-4.8>).
 
    $cek = pbes2_key_unwrap($kek, $enc_cek, $alg, $salt, $iter);
 
    # params:
-   #  $kek     .. key encryption key (arbitrary length)
+   #  $kek     .. password bytes
    #  $enc_cek .. encrypted content encryption key
    #  $alg     .. algorithm name e.g. 'PBES2-HS256+A128KW' (see rfc7518)
-   #  $salt    .. pbkdf2 salt
-   #  $iter    .. pbkdf2 iteration count
+   #  $salt    .. raw salt input (at least 8 bytes for JWE)
+   #  $iter    .. positive PBKDF2 iteration count (p2c)
 
 Values C<$enc_cek>, C<$cek>, C<$salt> and C<$kek> are binary octets.
 
@@ -567,9 +577,9 @@ Values C<$enc_cek>, C<$cek>, C<$salt> and C<$kek> are binary octets.
 
 RSA key wrap algorithm. Implements C<RSA1_5>, C<RSA-OAEP>, and
 C<RSA-OAEP-256> from RFC 7518 sections 4.2 and 4.3
-(L<https://tools.ietf.org/html/rfc7518#section-4.2>,
-L<https://tools.ietf.org/html/rfc7518#section-4.3>).
-Also supports C<RSA-OAEP-384> and C<RSA-OAEP-512>, which use SHA-384
+(L<https://www.rfc-editor.org/rfc/rfc7518.html#section-4.2>,
+L<https://www.rfc-editor.org/rfc/rfc7518.html#section-4.3>).
+B<Since: 0.040> Also supports C<RSA-OAEP-384> and C<RSA-OAEP-512>, which use SHA-384
 and SHA-512 respectively for both OAEP and MGF1.
 
    $enc_cek = rsa_key_wrap($kek, $cek, $alg);
@@ -594,12 +604,14 @@ RSA key unwrap algorithm. Supports the same algorithms as L</rsa_key_wrap>.
 
 Values C<$enc_cek> and C<$cek> are binary octets.
 
-B<SECURITY:> with C<RSA1_5> it croaks on invalid padding; do not reveal this
-failure to the sender (RFC 7516 section 11.5).
+B<Warning> With C<RSA1_5> this low-level function can report padding
+errors. Do not reveal these errors to the sender
+(L<RFC 7516 section 11.5|https://www.rfc-editor.org/rfc/rfc7516.html#section-11.5>).
+For JWE, use L<Crypt::JWT/decode_jwt> to handle decryption failures.
 
 =head2 ecdhaes_key_wrap
 
-ECDH+AESKW key agreement/wrap algorithm as defined in L<https://tools.ietf.org/html/rfc7518#section-4.6>
+ECDH+AESKW key agreement/wrap algorithm as defined in L<https://www.rfc-editor.org/rfc/rfc7518.html#section-4.6>
 (implements algorithms C<ECDH-ES+A128KW>, C<ECDH-ES+A192KW>, C<ECDH-ES+A256KW>).
 
    ($enc_cek, $epk) = ecdhaes_key_wrap($kek, $cek, $alg, $apu, $apv);
@@ -614,9 +626,12 @@ ECDH+AESKW key agreement/wrap algorithm as defined in L<https://tools.ietf.org/h
 
 Values C<$enc_cek> and C<$cek> are binary octets.
 
+C<$epk> is a JSON string containing the ephemeral public JWK.
+L<Crypt::JWT> converts it to a JSON object in the JWE header.
+
 =head2 ecdhaes_key_unwrap
 
-ECDH+AESKW key agreement/unwrap algorithm as defined in L<https://tools.ietf.org/html/rfc7518#section-4.6>
+ECDH+AESKW key agreement/unwrap algorithm as defined in L<https://www.rfc-editor.org/rfc/rfc7518.html#section-4.6>
 (implements algorithms C<ECDH-ES+A128KW>, C<ECDH-ES+A192KW>, C<ECDH-ES+A256KW>).
 
    $cek = ecdhaes_key_unwrap($kek, $enc_cek, $alg, $epk, $apu, $apv);
@@ -634,7 +649,7 @@ Values C<$enc_cek> and C<$cek> are binary octets.
 
 =head2 ecdh_key_wrap
 
-ECDH (Ephemeral Static) key agreement/wrap algorithm as defined in L<https://tools.ietf.org/html/rfc7518#section-4.6>
+Direct ECDH (Ephemeral Static) key agreement as defined in L<https://www.rfc-editor.org/rfc/rfc7518.html#section-4.6>
 (implements algorithm C<ECDH-ES>).
 
    ($cek, $epk) = ecdh_key_wrap($kek, $enc, $apu, $apv);
@@ -646,11 +661,13 @@ ECDH (Ephemeral Static) key agreement/wrap algorithm as defined in L<https://too
    #  $apu     .. base64url-encoded Agreement PartyUInfo Header Parameter
    #  $apv     .. base64url-encoded Agreement PartyVInfo Header Parameter
 
-C<$cek> contains binary octets. C<$epk> is a JSON string containing the ephemeral public JWK.
+C<$cek> is the derived content encryption key in binary octets. C<$epk>
+is a JSON string containing the ephemeral public JWK. L<Crypt::JWT>
+converts it to a JSON object in the JWE header.
 
 =head2 ecdh_key_unwrap
 
-ECDH (Ephemeral Static) key agreement/unwrap algorithm as defined in L<https://tools.ietf.org/html/rfc7518#section-4.6>
+Direct ECDH (Ephemeral Static) key agreement as defined in L<https://www.rfc-editor.org/rfc/rfc7518.html#section-4.6>
 (implements algorithm C<ECDH-ES>).
 
    $cek = ecdh_key_unwrap($kek, $enc, $epk, $apu, $apv);
@@ -663,7 +680,7 @@ ECDH (Ephemeral Static) key agreement/unwrap algorithm as defined in L<https://t
    #  $apu     .. base64url-encoded Agreement PartyUInfo Header Parameter
    #  $apv     .. base64url-encoded Agreement PartyVInfo Header Parameter
 
-Value C<$cek> - binary octets.
+C<$cek> is the derived content encryption key in binary octets.
 
 =head1 SEE ALSO
 

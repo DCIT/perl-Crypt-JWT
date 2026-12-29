@@ -1,7 +1,7 @@
 # Security Policy
 
 This is the Security Policy for the Perl
-[Crypt::JWT](https://metacpan.org/pod/Crypt-JWT) distribution.
+[Crypt::JWT](https://metacpan.org/dist/Crypt-JWT) distribution.
 
 ## How to Report a Security Vulnerability
 
