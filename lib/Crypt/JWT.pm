@@ -745,9 +745,14 @@ sub _payload_enc {
 sub _payload_dec {
   my ($payload, $decode_payload) = @_;
   return $payload if defined $decode_payload && $decode_payload == 0;
-  local $@;
-  my $decoded = eval { $payload_decoder->decode($payload) };
-  croak "JWT: payload not a valid JSON" if $decode_payload && $@;
+  my ($decoded, $error);
+  {
+    # Before Perl 5.14, unwinding a localized $@ can hide the croak below.
+    local $@;
+    $decoded = eval { $payload_decoder->decode($payload) };
+    $error = $@;
+  }
+  croak "JWT: payload not a valid JSON" if $decode_payload && $error;
   # Explicit JSON decoding maps null to undef. Auto mode preserves its bytes.
   return $decoded if $decode_payload || defined $decoded;
   return $payload;
@@ -1282,6 +1287,7 @@ sub _check_jws_crit {
 # RFC 7797 section 5.3. The JSON string and the signed UTF-8 octets
 # represent the same characters, including any escaped by the JSON encoder.
 sub _check_jws_text {
+  use utf8; # Perl 5.6 needs this for Unicode character classes.
   my ($text) = @_;
   croak "JWS: invalid Unicode in unencoded payload"
     if $text =~ /[^\x00-\x{10ffff}]/ || $text =~ /[\p{Cs}\p{Cn}]/;
@@ -1308,7 +1314,8 @@ sub _encode_jws {
   my $part = $args->{detached} ? '' : $signing_payload;
   if ($unencoded && !$args->{detached}) {
     if (!$compact) {
-      croak "JWS: unencoded $args->{serialization} payload must be UTF-8" unless utf8::decode($part);
+      # On Perl 5.6 the JSON backport returns false for valid '' and '0'.
+      croak "JWS: unencoded $args->{serialization} payload must be UTF-8" if $part && !utf8::decode($part);
       _check_jws_text($part);
     }
     else {

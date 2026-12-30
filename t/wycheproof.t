@@ -92,7 +92,7 @@ sub run_jwt_file {
     my $key = $g->{private};
     for my $t (@{ $g->{tests} }) {
       my $expect = $t->{result};
-      my $token  = $t->{jws} // $t->{jwe};
+      my $token  = defined $t->{jws} ? $t->{jws} : $t->{jwe};
       my $tag    = "$filename:$t->{tcId}";
 
       # A 'private' that looks like a JWK Set (has a 'keys' array) is a

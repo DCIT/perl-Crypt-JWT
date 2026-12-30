@@ -72,7 +72,9 @@ for my $bad ('a.b', "a\nb", "\0", "\x7f", "\xc3\xa9") {
 }
 
 my %flat = (%sign, serialization => 'flattened', unencoded_payload => 1);
-my $utf8 = "a.\0\n\"\\\xc3\xa9\xf0\x9f\xa6\x8a";
+my $utf8 = "a.\0\n\"\\\xc3\xa9\xe2\x82\xac";
+# U+1D11E is assigned in the Unicode tables shipped with Perl 5.8 and later.
+$utf8 .= "\xf0\x9d\x84\x9e" if $] >= 5.008;
 my $token = encode_jwt(%flat, payload => $utf8);
 my $result = decode_jwt(%verify, token => $token, unencoded_payload => 1);
 is($result, $utf8, 'flattened JSON preserves UTF-8 octets and control characters');
