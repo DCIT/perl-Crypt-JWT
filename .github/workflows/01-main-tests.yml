@@ -79,12 +79,12 @@ jobs:
           prove -j4 -b t
 
   windows:
-    name: Windows / Strawberry Perl ${{ matrix.perl }} (${{ matrix.bits }}-bit)
+    name: windows (${{ matrix.perl }} / ${{ matrix.bits }}-bit)
     runs-on: windows-latest
     strategy:
       fail-fast: false
       matrix:
-        perl: ['5.14', '5.24', '5.32', '5.38', '5.42']
+        perl: ['5.24', '5.32', '5.38', '5.42']
         bits: [64]
         # The setup action only provides x64 portable builds from 5.14 onward.
         # Archive URLs and SHA-256 digests come from https://strawberryperl.com/releases.json
@@ -101,6 +101,11 @@ jobs:
             bits: 64
             url: https://strawberryperl.com/download/5.12.0.0/strawberry-perl-5.12.0.0-64bit.zip
             sha256: d12714dec1550c0ed1589f1e5d7afd36a4c2cd31ae7998e34829207b79652370
+          # 5.14's bundled LWP fails to fetch CryptX. Use curl.exe and the pinned CPAN archive.
+          - perl: '5.14.4'
+            bits: 64
+            url: https://strawberryperl.com/download/5.14.4.1/strawberry-perl-5.14.4.1-64bit-portable.zip
+            sha256: f1843fcd272534aa842ba77a84fcc4db1bddccf1ede704fbe6936087fb2fc7d2
           - perl: '5.32.1'
             bits: 32
             url: https://strawberryperl.com/download/5.32.1.1/strawberry-perl-no64-5.32.1.1-32bit-portable.zip
