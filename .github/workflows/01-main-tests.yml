@@ -79,7 +79,39 @@ jobs:
           prove -j4 -b t
 
   windows:
+    name: Windows / Strawberry Perl ${{ matrix.perl }} (${{ matrix.bits }}-bit)
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        perl: ['5.14', '5.24', '5.32', '5.38', '5.42']
+        bits: [64]
+        # The setup action only provides x64 portable builds from 5.14 onward.
+        # Archive URLs and SHA-256 digests come from https://strawberryperl.com/releases.json
+        include:
+          - perl: '5.8.8'
+            bits: 32
+            url: https://strawberryperl.com/download/5.8.8/strawberry-perl-5.8.8.2.zip
+            sha256: 0c7a86e08c979baf5bda343bb59085acca286ca4109bc1287eb3e6865151ea80
+          - perl: '5.10.0'
+            bits: 32
+            url: https://strawberryperl.com/download/5.10.0/strawberry-perl-5.10.0.2.zip
+            sha256: ca231dbc45eed4f87a29f374f570fcfef2d1e4013be8e9c9de7709b272406e0d
+          - perl: '5.12.0'
+            bits: 64
+            url: https://strawberryperl.com/download/5.12.0.0/strawberry-perl-5.12.0.0-64bit.zip
+            sha256: d12714dec1550c0ed1589f1e5d7afd36a4c2cd31ae7998e34829207b79652370
+          - perl: '5.32.1'
+            bits: 32
+            url: https://strawberryperl.com/download/5.32.1.1/strawberry-perl-no64-5.32.1.1-32bit-portable.zip
+            sha256: 1d82f0b6e64ca937b41073d87fb3309e901e62c8c1edf9b0cc4c8469c6064965
+          - perl: '5.38.2'
+            bits: 32
+            ivbits: 64
+            url: https://github.com/StrawberryPerl/Perl-Dist-Strawberry/releases/download/SP_5382_32bit/strawberry-perl-5.38.2.1-32bit-portable.zip
+            sha256: c09a06d1e10e81a70b5f251938303b425680dad829ff738501ce96de99c640d9
+    env:
+      AUTHOR_MODE: '0'
     steps:
       - name: Set git to use LF
         run: |
@@ -88,22 +120,34 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
-      - name: Set up Perl
+      - name: Set up Strawberry Perl
+        if: ${{ !matrix.url }}
+        uses: shogo82148/actions-setup-perl@5ea674d4659deeadfc66a192e90a239404c012f2  # v1.44.6
+        with:
+          distribution: strawberry
+          perl-version: ${{ matrix.perl }}
+      - name: Set up archived Strawberry Perl
+        if: matrix.url
+        run: ./.github/scripts/setup-strawberry.ps1 -Url '${{ matrix.url }}' -Sha256 '${{ matrix.sha256 }}'
+      - name: Check Perl version and architecture
         run: |
-          choco install strawberryperl
-          echo "C:\strawberry\c\bin;C:\strawberry\perl\site\bin;C:\strawberry\perl\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-      - name: perl -V
-        run: perl -V
-      - name: Install Dependencies
-        run: |
-          cpanm --installdeps .
+          perl -V
+          $version, $ptr, $iv = (perl -MConfig -e 'print join q( ), @Config{qw(version ptrsize ivsize)}') -split ' '
+          $expected = '${{ matrix.perl }}'
+          if ($version -ne $expected -and $version -notlike "$expected.*") {
+            throw "Expected Perl $expected, got $version"
+          }
+          if (8 * $ptr -ne ${{ matrix.bits }} -or 8 * $iv -ne ${{ matrix.ivbits || matrix.bits }}) {
+            throw "Unexpected Perl $version (ptrsize=$ptr, ivsize=$iv)"
+          }
+      - name: Install dependencies
+        if: ${{ !matrix.url }}
+        run: cpanm --installdeps .
+      - name: Configure
+        run: perl Makefile.PL
       - name: Run build
         run: |
-          perl Makefile.PL
-          make -j4
-        env:
-          AUTHOR_MODE: 0
+          # Older Strawberry releases use dmake, newer ones use gmake.
+          & (perl -MConfig -e 'print $Config{make}')
       - name: Run tests
         run: prove -j4 -b t
-        env:
-          AUTHOR_MODE: 0
