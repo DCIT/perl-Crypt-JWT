@@ -1,0 +1,39 @@
+name: 02-macos
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mac:
+    runs-on: macos-26
+    timeout-minutes: 10
+    env:
+      AUTHOR_MODE: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Perl
+        uses: shogo82148/actions-setup-perl@5ea674d4659deeadfc66a192e90a239404c012f2  # v1.44.6
+        with:
+          perl-version: '5.42'
+      - name: perl -V
+        run: perl -V
+      - name: Install dependencies
+        run: cpanm -n --installdeps .
+      - name: Run build
+        run: |
+          perl Makefile.PL
+          make -j4
+      - name: Run tests
+        run: prove -j4 -b t

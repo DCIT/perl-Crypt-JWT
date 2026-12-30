@@ -17,6 +17,9 @@ on:
       - '*'
   pull_request:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
@@ -34,9 +37,11 @@ jobs:
         relver:
           - "15.1"
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
       - name: Start VM
-        uses: vmactions/freebsd-vm@v1
+        uses: vmactions/freebsd-vm@6039daf7922cbb2e6f15e364505b13e777a06c45  # v1.6.2
         with:
           release: "${{matrix.relver}}"
           arch: "${{matrix.hwarch}}"
@@ -63,9 +68,7 @@ jobs:
           set -eu
           pkg update
           pkg install -y curl perl5 p5-App-cpanminus p5-Math-BigInt
-          curl -L https://cpanmin.us/ -o cpanm
-          chmod +x cpanm
-          ./cpanm -n --installdeps .
+          cpanm --mirror https://cpan.metacpan.org --mirror-only -n --installdeps .
           perl -V
       - name: Build
         shell: freebsd {0}
@@ -90,9 +93,11 @@ jobs:
         relver:
           - 10.1
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
       - name: Start VM
-        uses: vmactions/netbsd-vm@v1
+        uses: vmactions/netbsd-vm@21339cf88be0feed8dbf0021713e38f0af80efb0  # v1.5.5
         with:
           release: "${{matrix.relver}}"
           arch: "${{matrix.hwarch}}"
@@ -117,9 +122,7 @@ jobs:
         run: |
           set -eu
           pkg_add curl perl p5-App-cpanminus p5-Math-BigInt
-          curl -L https://cpanmin.us/ -o cpanm
-          chmod +x cpanm
-          ./cpanm -n --installdeps .
+          cpanm --mirror https://cpan.metacpan.org --mirror-only -n --installdeps .
           perl -V
       - name: Build
         shell: netbsd {0}
@@ -144,9 +147,11 @@ jobs:
         relver:
           - 7.8
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
       - name: Start VM
-        uses: vmactions/openbsd-vm@v1
+        uses: vmactions/openbsd-vm@e134fcc94e49365caeaf8934e490b79381d4b1b4  # v1.5.0
         with:
           release: "${{matrix.relver}}"
           arch: "${{matrix.hwarch}}"
@@ -174,9 +179,11 @@ jobs:
           echo "https://ftp.eu.openbsd.org/pub/OpenBSD" > /etc/installurl
           pkg_add -u
           pkg_add curl
-          curl -L https://cpanmin.us/ -o cpanm
-          chmod +x cpanm
-          ./cpanm -n --installdeps .
+          # OpenBSD 7.8 has no cpanminus package.
+          curl -fsSL https://cpan.metacpan.org/authors/id/M/MI/MIYAGAWA/App-cpanminus-1.7049.tar.gz -o /tmp/cpanm.tar.gz
+          test "$(sha256 -q /tmp/cpanm.tar.gz)" = b9ffb88e62a06aa91bd7d5a28ef6bdbb942608aea90e3969aa29b33640035214
+          tar -xzf /tmp/cpanm.tar.gz -C /tmp App-cpanminus-1.7049/bin/cpanm
+          perl /tmp/App-cpanminus-1.7049/bin/cpanm -n --installdeps .
           perl -V
       - name: Build
         shell: openbsd {0}
